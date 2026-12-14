@@ -1,0 +1,1338 @@
+"""Trucker OS (trucker-ye.online) — Phase 1 Database Models & Bootstrap.
+
+SQLAlchemy 2.0 Async + GeoAlchemy2 (PostGIS) + TimescaleDB schema covering:
+- Multi-Tenant IAM & White-Label Portal Configuration
+- Yemen & GCC Logistics Hubs (12 built-in geospatial hubs)
+- Pillar 1: Truck Portal (driver.trucker-ye.online) & Live Availability Toggles
+- Pillar 2: Shipper/Trader/Broker Portal (shipper.trucker-ye.online) & Direct Rentals
+- Pillar 3: Public Marketplace (market.trucker-ye.online) with Guest PII Masking
+- 10-Second Live GPS Telemetry (TimescaleDB Hypertable)
+- WMS Multi-UoM Inventory & Offline-First Warehouse Scanner Ledger
+- US GAAP Double-Entry Accounting Engine (Integer USD Cents BIGINT + Multi-Currency)
+"""
+
+from __future__ import annotations
+
+import enum
+import os
+import uuid
+from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+from geoalchemy2 import Geography
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Enum as SAEnum,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    select,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+# ==============================================================================
+# Declarative Base & Shared Mixins
+# ==============================================================================
+
+
+class Base(DeclarativeBase):
+    """Root declarative base for all Trucker OS ORM entities."""
+
+    type_annotation_map = {
+        dict[str, Any]: JSONB,
+    }
+
+
+def utcnow() -> datetime:
+    """Return timezone-aware UTC timestamp."""
+    return datetime.now(timezone.utc)
+
+
+class TimestampMixin:
+    """Standard audit timestamps for mutable operational tables."""
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("TIMEZONE('utc', NOW())"),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        onupdate=utcnow,
+        server_default=text("TIMEZONE('utc', NOW())"),
+        nullable=False,
+    )
+
+
+# ==============================================================================
+# Core Domain Enumerations
+# ==============================================================================
+
+
+class CurrencyCode(str, enum.Enum):
+    """Supported display & settlement currencies (ledger base is always USD cents)."""
+
+    USD = "USD"
+    SAR = "SAR"
+    YER_ADEN = "YER_ADEN"
+    YER_SANAA = "YER_SANAA"
+
+
+class LocaleCode(str, enum.Enum):
+    """Bilingual RTL / LTR UI & notification locales."""
+
+    AR = "ar"
+    EN = "en"
+
+
+class TenantType(str, enum.Enum):
+    """Multi-tenant organization classifications across the 3-Pillar platform."""
+
+    PLATFORM_OPERATOR = "PLATFORM_OPERATOR"
+    CARRIER_FLEET = "CARRIER_FLEET"
+    OWNER_OPERATOR = "OWNER_OPERATOR"
+    SHIPPER_ENTERPRISE = "SHIPPER_ENTERPRISE"
+    TRADER_WHOLESALER = "TRADER_WHOLESALER"
+    FREIGHT_BROKER = "FREIGHT_BROKER"
+    WAREHOUSE_OPERATOR = "WAREHOUSE_OPERATOR"
+
+
+class UserRole(str, enum.Enum):
+    """Role-based access control across white-label portals and mobile apps."""
+
+    SUPER_ADMIN = "SUPER_ADMIN"
+    FINANCE_CONTROLLER = "FINANCE_CONTROLLER"
+    TENANT_ADMIN = "TENANT_ADMIN"
+    DISPATCHER = "DISPATCHER"
+    DRIVER = "DRIVER"
+    SHIPPER_MANAGER = "SHIPPER_MANAGER"
+    BROKER_AGENT = "BROKER_AGENT"
+    WAREHOUSE_SUPERVISOR = "WAREHOUSE_SUPERVISOR"
+    WAREHOUSE_SCANNER = "WAREHOUSE_SCANNER"
+
+
+class TruckAvailabilityStatus(str, enum.Enum):
+    """Pillar 1 instant availability toggles for registered commercial trucks."""
+
+    AVAILABLE_NOW = "AVAILABLE_NOW"
+    AVAILABLE_SOON = "AVAILABLE_SOON"
+    EN_ROUTE_LOADED = "EN_ROUTE_LOADED"
+    NOT_AVAILABLE = "NOT_AVAILABLE"
+    MAINTENANCE = "MAINTENANCE"
+
+
+class TruckType(str, enum.Enum):
+    """Commercial heavy vehicle body classes common across Yemen & GCC corridors."""
+
+    FLATBED_12M = "FLATBED_12M"
+    CURTAINSIDER = "CURTAINSIDER"
+    REEFER_CHILLED = "REEFER_CHILLED"
+    REEFER_FROZEN = "REEFER_FROZEN"
+    DRY_BOX_VAN = "DRY_BOX_VAN"
+    FUEL_TANKER = "FUEL_TANKER"
+    WATER_TANKER = "WATER_TANKER"
+    LOWBED_HEAVY = "LOWBED_HEAVY"
+    TIPPER_DUMP = "TIPPER_DUMP"
+    CONTAINER_CHASSIS_40FT = "CONTAINER_CHASSIS_40FT"
+    CONTAINER_CHASSIS_20FT = "CONTAINER_CHASSIS_20FT"
+    DYNA_LIGHT_TRUCK = "DYNA_LIGHT_TRUCK"
+
+
+class ShipmentStatus(str, enum.Enum):
+    """End-to-end freight lifecycle from marketplace publication to settled POD."""
+
+    DRAFT = "DRAFT"
+    OPEN_MARKETPLACE = "OPEN_MARKETPLACE"
+    BIDDING_REVIEW = "BIDDING_REVIEW"
+    BOOKED_ESCROW_PENDING = "BOOKED_ESCROW_PENDING"
+    ESCROW_FUNDED = "ESCROW_FUNDED"
+    DISPATCHED = "DISPATCHED"
+    AT_PICKUP = "AT_PICKUP"
+    IN_TRANSIT = "IN_TRANSIT"
+    AT_BORDER_CUSTOMS = "AT_BORDER_CUSTOMS"
+    AT_DELIVERY = "AT_DELIVERY"
+    POD_VERIFIED = "POD_VERIFIED"
+    SETTLED = "SETTLED"
+    DISPUTED = "DISPUTED"
+    CANCELLED = "CANCELLED"
+
+
+class BidStatus(str, enum.Enum):
+    """Marketplace carrier bid lifecycle."""
+
+    SUBMITTED = "SUBMITTED"
+    SHORTLISTED = "SHORTLISTED"
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    WITHDRAWN = "WITHDRAWN"
+    EXPIRED = "EXPIRED"
+
+
+class RentalStatus(str, enum.Enum):
+    """Pillar 2 direct truck rental lifecycle."""
+
+    REQUESTED = "REQUESTED"
+    CONFIRMED = "CONFIRMED"
+    ACTIVE = "ACTIVE"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
+
+
+class EscrowStatus(str, enum.Enum):
+    """Escrow contract funding & release states."""
+
+    PENDING_DEPOSIT = "PENDING_DEPOSIT"
+    FUNDED = "FUNDED"
+    FUEL_ADVANCE_DISBURSED = "FUEL_ADVANCE_DISBURSED"
+    RELEASED_TO_CARRIER = "RELEASED_TO_CARRIER"
+    REFUNDED_TO_SHIPPER = "REFUNDED_TO_SHIPPER"
+    DISPUTE_FROZEN = "DISPUTE_FROZEN"
+
+
+class AccountCategory(str, enum.Enum):
+    """US GAAP 5-category double-entry chart of accounts."""
+
+    ASSET = "ASSET"
+    LIABILITY = "LIABILITY"
+    EQUITY = "EQUITY"
+    REVENUE = "REVENUE"
+    EXPENSE = "EXPENSE"
+
+
+class NormalBalance(str, enum.Enum):
+    """Normal accounting side for US GAAP GL accounts."""
+
+    DEBIT = "DEBIT"
+    CREDIT = "CREDIT"
+
+
+class JournalStatus(str, enum.Enum):
+    """Double-entry journal posting state."""
+
+    POSTED = "POSTED"
+    REVERSED = "REVERSED"
+
+
+class UomType(str, enum.Enum):
+    """Standard warehouse inventory Units of Measure."""
+
+    UNIT = "UNIT"
+    CARTON = "CARTON"
+    PALLET = "PALLET"
+    BAG_50KG = "BAG_50KG"
+    DRUM_200L = "DRUM_200L"
+    KILOGRAM = "KILOGRAM"
+    METRIC_TON = "METRIC_TON"
+    CBM = "CBM"
+
+
+class ScanActionType(str, enum.Enum):
+    """Mobile Warehouse Scanner operations (offline-first queue)."""
+
+    INBOUND_RECEIVING = "INBOUND_RECEIVING"
+    PUTAWAY = "PUTAWAY"
+    PICKING = "PICKING"
+    PACKING = "PACKING"
+    OUTBOUND_LOADING = "OUTBOUND_LOADING"
+    CYCLE_COUNT = "CYCLE_COUNT"
+    DAMAGE_QUARANTINE = "DAMAGE_QUARANTINE"
+
+
+# ==============================================================================
+# 1. Multi-Tenant IAM, White-Label Branding & Regional Logistics Hubs
+# ==============================================================================
+
+
+class Tenant(Base, TimestampMixin):
+    """Multi-tenant organization with white-label domain and currency preferences."""
+
+    __tablename__ = "tenants"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    name_en: Mapped[str] = mapped_column(String(180), nullable=False)
+    name_ar: Mapped[str] = mapped_column(String(180), nullable=False)
+    tenant_type: Mapped[TenantType] = mapped_column(
+        SAEnum(TenantType, name="tenant_type_enum"),
+        nullable=False,
+        index=True,
+    )
+    custom_subdomain: Mapped[str | None] = mapped_column(String(180), unique=True, nullable=True)
+    commercial_registration_no: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tax_vat_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    default_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    default_locale: Mapped[LocaleCode] = mapped_column(
+        SAEnum(LocaleCode, name="locale_code_enum"),
+        default=LocaleCode.AR,
+        nullable=False,
+    )
+    kyc_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    branding_config: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False
+    )
+
+    users: Mapped[list[User]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
+    trucks: Mapped[list[Truck]] = relationship(back_populates="carrier_tenant")
+    warehouses: Mapped[list[Warehouse]] = relationship(back_populates="tenant")
+
+
+class User(Base, TimestampMixin):
+    """Authenticated portal or mobile user bound to a tenant and role."""
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    phone_e164: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    full_name_en: Mapped[str] = mapped_column(String(180), nullable=False)
+    full_name_ar: Mapped[str] = mapped_column(String(180), nullable=False)
+    role: Mapped[UserRole] = mapped_column(
+        SAEnum(UserRole, name="user_role_enum"),
+        nullable=False,
+        index=True,
+    )
+    preferred_locale: Mapped[LocaleCode] = mapped_column(
+        SAEnum(LocaleCode, name="locale_code_enum"),
+        default=LocaleCode.AR,
+        nullable=False,
+    )
+    preferred_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    tenant: Mapped[Tenant] = relationship(back_populates="users")
+    driver_profile: Mapped[DriverProfile | None] = relationship(
+        back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class LogisticsHub(Base, TimestampMixin):
+    """Built-in Yemen & GCC strategic ports, cities, and land border crossings."""
+
+    __tablename__ = "logistics_hubs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    hub_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
+    name_en: Mapped[str] = mapped_column(String(120), nullable=False)
+    name_ar: Mapped[str] = mapped_column(String(120), nullable=False)
+    country_iso2: Mapped[str] = mapped_column(String(2), nullable=False, index=True)
+    region_zone: Mapped[str] = mapped_column(String(64), nullable=False)
+    is_seaport: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_border_crossing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    latitude: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    longitude: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    geofence_radius_meters: Mapped[int] = mapped_column(Integer, default=15000, nullable=False)
+    location: Mapped[Any] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True),
+        nullable=False,
+    )
+
+
+# ==============================================================================
+# 2. Pillar 1 — Truck Portal (driver.trucker-ye.online)
+# ==============================================================================
+
+
+class DriverProfile(Base, TimestampMixin):
+    """Driver compliance, licensing, and cross-border GCC/Yemen documentation."""
+
+    __tablename__ = "driver_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    national_id_number: Mapped[str] = mapped_column(String(64), nullable=False)
+    heavy_license_number: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    license_expiry_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    gcc_border_permit_valid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    kyc_document_s3_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    rating_avg: Mapped[Decimal] = mapped_column(Numeric(3, 2), default=Decimal("5.00"), nullable=False)
+    completed_trips_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    user: Mapped[User] = relationship(back_populates="driver_profile")
+
+
+class Truck(Base, TimestampMixin):
+    """Registered commercial truck with live GPS coordinates and instant availability toggle."""
+
+    __tablename__ = "trucks"
+    __table_args__ = (
+        CheckConstraint("payload_capacity_kg > 0", name="ck_trucks_payload_positive"),
+        CheckConstraint("daily_rental_rate_cents >= 0", name="ck_trucks_daily_rate_nonneg"),
+        CheckConstraint("per_km_rate_cents >= 0", name="ck_trucks_per_km_rate_nonneg"),
+        Index("ix_trucks_public_status", "is_public_listed", "availability_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    carrier_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    assigned_driver_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    home_hub_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("logistics_hubs.id", ondelete="SET NULL"), nullable=True
+    )
+    plate_number: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    plate_country_iso2: Mapped[str] = mapped_column(String(2), default="YE", nullable=False)
+    truck_type: Mapped[TruckType] = mapped_column(
+        SAEnum(TruckType, name="truck_type_enum"),
+        nullable=False,
+        index=True,
+    )
+    make_model: Mapped[str] = mapped_column(String(120), nullable=False)
+    manufacture_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_capacity_kg: Mapped[int] = mapped_column(Integer, nullable=False)
+    cargo_volume_cbm: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False)
+    has_reefer_unit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    has_gps_tracker: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    gcc_cross_border_approved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    # Pillar 1 Live Status & Marketplace Visibility
+    availability_status: Mapped[TruckAvailabilityStatus] = mapped_column(
+        SAEnum(TruckAvailabilityStatus, name="truck_availability_status_enum"),
+        default=TruckAvailabilityStatus.AVAILABLE_NOW,
+        nullable=False,
+        index=True,
+    )
+    available_from_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_public_listed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    allow_direct_rental: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    # Financial Pricing (Always Integer USD Cents BIGINT)
+    daily_rental_rate_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    per_km_rate_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+
+    # Latest Broadcasted GPS Snapshot (PostGIS Geography Point)
+    current_latitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
+    current_longitude: Mapped[Decimal | None] = mapped_column(Numeric(9, 6), nullable=True)
+    current_location: Mapped[Any | None] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True),
+        nullable=True,
+    )
+    current_heading_deg: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    current_speed_kmh: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), nullable=True)
+    last_gps_ping_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    carrier_tenant: Mapped[Tenant] = relationship(back_populates="trucks")
+    availability_logs: Mapped[list[TruckAvailabilityLog]] = relationship(
+        back_populates="truck", cascade="all, delete-orphan"
+    )
+
+
+class TruckAvailabilityLog(Base):
+    """Immutable audit log of every Pillar 1 truck availability toggle."""
+
+    __tablename__ = "truck_availability_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    truck_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trucks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    changed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    previous_status: Mapped[TruckAvailabilityStatus] = mapped_column(
+        SAEnum(TruckAvailabilityStatus, name="truck_availability_status_enum"),
+        nullable=False,
+    )
+    new_status: Mapped[TruckAvailabilityStatus] = mapped_column(
+        SAEnum(TruckAvailabilityStatus, name="truck_availability_status_enum"),
+        nullable=False,
+    )
+    reason_note: Mapped[str | None] = mapped_column(String(280), nullable=True)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+
+    truck: Mapped[Truck] = relationship(back_populates="availability_logs")
+
+
+# ==============================================================================
+# 3. Pillar 2 (Shipper Portal) & Pillar 3 (Public Marketplace)
+# ==============================================================================
+
+
+class Shipment(Base, TimestampMixin):
+    """Published freight load with PostGIS origin/destination and integer USD cents pricing."""
+
+    __tablename__ = "shipments"
+    __table_args__ = (
+        CheckConstraint("target_rate_cents >= 0", name="ck_shipments_target_rate_nonneg"),
+        CheckConstraint(
+            "agreed_rate_cents IS NULL OR agreed_rate_cents > 0",
+            name="ck_shipments_agreed_rate_pos",
+        ),
+        CheckConstraint("cargo_weight_kg > 0", name="ck_shipments_weight_pos"),
+        Index("ix_shipments_market_search", "is_public_marketplace", "status", "required_truck_type"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    reference_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    shipper_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    assigned_carrier_tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    assigned_truck_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trucks.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    origin_hub_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("logistics_hubs.id", ondelete="RESTRICT"), nullable=False
+    )
+    destination_hub_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("logistics_hubs.id", ondelete="RESTRICT"), nullable=False
+    )
+    origin_location: Mapped[Any] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True), nullable=False
+    )
+    destination_location: Mapped[Any] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True), nullable=False
+    )
+    origin_address_en: Mapped[str] = mapped_column(String(240), nullable=False)
+    origin_address_ar: Mapped[str] = mapped_column(String(240), nullable=False)
+    destination_address_en: Mapped[str] = mapped_column(String(240), nullable=False)
+    destination_address_ar: Mapped[str] = mapped_column(String(240), nullable=False)
+
+    # Bilingual Cargo Details
+    title_en: Mapped[str] = mapped_column(String(200), nullable=False)
+    title_ar: Mapped[str] = mapped_column(String(200), nullable=False)
+    commodity_category: Mapped[str] = mapped_column(String(80), nullable=False)
+    required_truck_type: Mapped[TruckType] = mapped_column(
+        SAEnum(TruckType, name="truck_type_enum"), nullable=False
+    )
+    cargo_weight_kg: Mapped[int] = mapped_column(Integer, nullable=False)
+    cargo_volume_cbm: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False)
+    requires_temperature_control: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    target_temp_celsius: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    estimated_distance_km: Mapped[Decimal] = mapped_column(Numeric(8, 2), nullable=False)
+
+    # Schedule & Status
+    pickup_window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    pickup_window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    delivery_deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[ShipmentStatus] = mapped_column(
+        SAEnum(ShipmentStatus, name="shipment_status_enum"),
+        default=ShipmentStatus.OPEN_MARKETPLACE,
+        nullable=False,
+        index=True,
+    )
+
+    # Pillar 3 Public Marketplace & PII Masking Controls
+    is_public_marketplace: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    mask_contact_for_guests: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    shipper_contact_phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    consignee_contact_phone: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    # Monetary Amounts (Always Integer USD Cents BIGINT)
+    target_rate_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    agreed_rate_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    display_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+
+    # S3 Proof of Delivery & Bill of Lading References
+    bol_s3_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    pod_s3_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    pod_signed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    bids: Mapped[list[ShipmentBid]] = relationship(
+        back_populates="shipment", cascade="all, delete-orphan"
+    )
+    escrow_contract: Mapped[EscrowContract | None] = relationship(
+        back_populates="shipment", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class ShipmentBid(Base, TimestampMixin):
+    """Carrier / driver competitive quote submitted on Pillar 3 marketplace shipments."""
+
+    __tablename__ = "shipment_bids"
+    __table_args__ = (
+        CheckConstraint("bid_amount_cents > 0", name="ck_shipment_bids_amount_pos"),
+        UniqueConstraint("shipment_id", "truck_id", name="uq_shipment_bids_shipment_truck"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    shipment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shipments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    carrier_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    truck_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trucks.id", ondelete="CASCADE"), nullable=False
+    )
+    bid_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    quote_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    proposed_pickup_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[BidStatus] = mapped_column(
+        SAEnum(BidStatus, name="bid_status_enum"),
+        default=BidStatus.SUBMITTED,
+        nullable=False,
+        index=True,
+    )
+
+    shipment: Mapped[Shipment] = relationship(back_populates="bids")
+
+
+class TruckRentalBooking(Base, TimestampMixin):
+    """Pillar 2 direct truck charter / rental agreement from Shipper Portal."""
+
+    __tablename__ = "truck_rental_bookings"
+    __table_args__ = (
+        CheckConstraint("rental_days > 0", name="ck_rental_days_pos"),
+        CheckConstraint("total_rental_cents > 0", name="ck_rental_total_pos"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    booking_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    shipper_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    carrier_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    truck_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trucks.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    start_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    end_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rental_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    daily_rate_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_rental_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    platform_fee_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    display_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    status: Mapped[RentalStatus] = mapped_column(
+        SAEnum(RentalStatus, name="rental_status_enum"),
+        default=RentalStatus.REQUESTED,
+        nullable=False,
+        index=True,
+    )
+
+
+class EscrowContract(Base, TimestampMixin):
+    """Escrow split contract supporting 40% Fuel Advances and 2.5% QuickPay settlements."""
+
+    __tablename__ = "escrow_contracts"
+    __table_args__ = (
+        CheckConstraint("gross_amount_cents > 0", name="ck_escrow_gross_pos"),
+        CheckConstraint("platform_commission_cents >= 0", name="ck_escrow_comm_nonneg"),
+        CheckConstraint("fuel_advance_cents >= 0", name="ck_escrow_fuel_adv_nonneg"),
+        CheckConstraint("quickpay_fee_cents >= 0", name="ck_escrow_quickpay_nonneg"),
+        CheckConstraint(
+            "fuel_advance_cents <= (gross_amount_cents * 40) / 100",
+            name="ck_escrow_fuel_advance_max_40pct",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    shipment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shipments.id", ondelete="RESTRICT"), unique=True, nullable=False
+    )
+    shipper_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False
+    )
+    carrier_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False
+    )
+    gross_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    platform_commission_bps: Mapped[int] = mapped_column(Integer, default=500, nullable=False)
+    platform_commission_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    fuel_advance_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    fuel_advance_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    quickpay_elected: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    quickpay_fee_bps: Mapped[int] = mapped_column(Integer, default=250, nullable=False)
+    quickpay_fee_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    carrier_net_payout_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    settlement_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    status: Mapped[EscrowStatus] = mapped_column(
+        SAEnum(EscrowStatus, name="escrow_status_enum"),
+        default=EscrowStatus.PENDING_DEPOSIT,
+        nullable=False,
+        index=True,
+    )
+    funded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    shipment: Mapped[Shipment] = relationship(back_populates="escrow_contract")
+
+
+# ==============================================================================
+# 4. 10-Second Live GPS Telemetry (TimescaleDB Hypertable)
+# ==============================================================================
+
+
+class GpsTelemetryPing(Base):
+    """High-frequency 10-second GPS telemetry partitioned as a TimescaleDB hypertable."""
+
+    __tablename__ = "gps_telemetry_pings"
+    __table_args__ = (
+        Index("ix_gps_pings_shipment_time", "shipment_id", "recorded_at"),
+    )
+
+    truck_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("trucks.id", ondelete="CASCADE"), primary_key=True
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), primary_key=True, default=utcnow
+    )
+    shipment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shipments.id", ondelete="SET NULL"), nullable=True
+    )
+    latitude: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    longitude: Mapped[Decimal] = mapped_column(Numeric(9, 6), nullable=False)
+    location: Mapped[Any] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True), nullable=False
+    )
+    speed_kmh: Mapped[Decimal] = mapped_column(Numeric(6, 2), default=Decimal("0.00"), nullable=False)
+    heading_deg: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("0.00"), nullable=False)
+    altitude_meters: Mapped[Decimal | None] = mapped_column(Numeric(7, 2), nullable=True)
+    fuel_level_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    reefer_temp_celsius: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    battery_pct: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_offline_synced: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    nearest_hub_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("logistics_hubs.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+# ==============================================================================
+# 5. WMS Multi-UoM Inventory & Offline Warehouse Scanner
+# ==============================================================================
+
+
+class Warehouse(Base, TimestampMixin):
+    """Physical warehouse facility tied to a Yemen/GCC hub and tenant."""
+
+    __tablename__ = "warehouses"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    hub_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("logistics_hubs.id", ondelete="RESTRICT"), nullable=False
+    )
+    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    name_en: Mapped[str] = mapped_column(String(160), nullable=False)
+    name_ar: Mapped[str] = mapped_column(String(160), nullable=False)
+    total_capacity_cbm: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    is_cold_storage: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    location: Mapped[Any] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=True), nullable=False
+    )
+
+    tenant: Mapped[Tenant] = relationship(back_populates="warehouses")
+    zones: Mapped[list[WarehouseZone]] = relationship(
+        back_populates="warehouse", cascade="all, delete-orphan"
+    )
+
+
+class WarehouseZone(Base, TimestampMixin):
+    """Rack / aisle / bin zone inside a warehouse."""
+
+    __tablename__ = "warehouse_zones"
+    __table_args__ = (
+        UniqueConstraint("warehouse_id", "zone_code", name="uq_warehouse_zones_code"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    warehouse_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("warehouses.id", ondelete="CASCADE"), nullable=False
+    )
+    zone_code: Mapped[str] = mapped_column(String(40), nullable=False)
+    zone_type: Mapped[str] = mapped_column(String(40), default="AMBIENT_RACK", nullable=False)
+    max_weight_kg: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    warehouse: Mapped[Warehouse] = relationship(back_populates="zones")
+
+
+class InventoryItem(Base, TimestampMixin):
+    """SKU master record with base Unit of Measure and USD cents unit valuation."""
+
+    __tablename__ = "inventory_items"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "sku", name="uq_inventory_items_tenant_sku"),
+        CheckConstraint("unit_cost_cents >= 0", name="ck_inventory_unit_cost_nonneg"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sku: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    barcode_ean13: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    name_en: Mapped[str] = mapped_column(String(200), nullable=False)
+    name_ar: Mapped[str] = mapped_column(String(200), nullable=False)
+    base_uom: Mapped[UomType] = mapped_column(
+        SAEnum(UomType, name="uom_type_enum"), default=UomType.UNIT, nullable=False
+    )
+    unit_weight_kg: Mapped[Decimal] = mapped_column(Numeric(10, 3), nullable=False)
+    unit_volume_cbm: Mapped[Decimal] = mapped_column(Numeric(10, 4), nullable=False)
+    unit_cost_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    requires_lot_tracking: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    uom_conversions: Mapped[list[UnitOfMeasureConversion]] = relationship(
+        back_populates="item", cascade="all, delete-orphan"
+    )
+
+
+class UnitOfMeasureConversion(Base):
+    """Multi-UoM conversion ladder per SKU (e.g., 1 PALLET = 40 CARTON = 480 UNIT)."""
+
+    __tablename__ = "uom_conversions"
+    __table_args__ = (
+        UniqueConstraint("item_id", "from_uom", "to_uom", name="uq_uom_conversion_pair"),
+        CheckConstraint("conversion_factor > 0", name="ck_uom_factor_positive"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("inventory_items.id", ondelete="CASCADE"), nullable=False
+    )
+    from_uom: Mapped[UomType] = mapped_column(SAEnum(UomType, name="uom_type_enum"), nullable=False)
+    to_uom: Mapped[UomType] = mapped_column(SAEnum(UomType, name="uom_type_enum"), nullable=False)
+    conversion_factor: Mapped[Decimal] = mapped_column(Numeric(14, 4), nullable=False)
+
+    item: Mapped[InventoryItem] = relationship(back_populates="uom_conversions")
+
+
+class InventoryStockBalance(Base, TimestampMixin):
+    """Real-time base-UoM stock balance per warehouse zone and lot."""
+
+    __tablename__ = "inventory_stock_balances"
+    __table_args__ = (
+        UniqueConstraint(
+            "warehouse_id", "zone_id", "item_id", "lot_number", name="uq_stock_balance_slot"
+        ),
+        CheckConstraint("quantity_base_uom >= 0", name="ck_stock_qty_nonneg"),
+        CheckConstraint("reserved_base_uom >= 0", name="ck_stock_reserved_nonneg"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    warehouse_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("warehouses.id", ondelete="CASCADE"), nullable=False
+    )
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("warehouse_zones.id", ondelete="CASCADE"), nullable=False
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("inventory_items.id", ondelete="CASCADE"), nullable=False
+    )
+    lot_number: Mapped[str] = mapped_column(String(64), default="DEFAULT", nullable=False)
+    expiry_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quantity_base_uom: Mapped[Decimal] = mapped_column(
+        Numeric(16, 4), default=Decimal("0"), nullable=False
+    )
+    reserved_base_uom: Mapped[Decimal] = mapped_column(
+        Numeric(16, 4), default=Decimal("0"), nullable=False
+    )
+
+
+class WarehouseScanEvent(Base):
+    """Offline-first mobile scanner event log with client idempotency key."""
+
+    __tablename__ = "warehouse_scan_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_event_id: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    warehouse_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("warehouses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("warehouse_zones.id", ondelete="CASCADE"), nullable=False
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("inventory_items.id", ondelete="CASCADE"), nullable=False
+    )
+    shipment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("shipments.id", ondelete="SET NULL"), nullable=True
+    )
+    scanned_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    action_type: Mapped[ScanActionType] = mapped_column(
+        SAEnum(ScanActionType, name="scan_action_type_enum"), nullable=False
+    )
+    scanned_barcode: Mapped[str] = mapped_column(String(128), nullable=False)
+    scanned_uom: Mapped[UomType] = mapped_column(
+        SAEnum(UomType, name="uom_type_enum"), nullable=False
+    )
+    quantity_scanned: Mapped[Decimal] = mapped_column(Numeric(16, 4), nullable=False)
+    quantity_base_delta: Mapped[Decimal] = mapped_column(Numeric(16, 4), nullable=False)
+    lot_number: Mapped[str] = mapped_column(String(64), default="DEFAULT", nullable=False)
+    device_recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    server_synced_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+# ==============================================================================
+# 6. US GAAP Double-Entry Accounting & Multi-Currency FX Engine
+# ==============================================================================
+
+
+class FxRateSnapshot(Base):
+    """Timestamped FX rate table mapping 1 USD to SAR, YER Aden, and YER Sana'a."""
+
+    __tablename__ = "fx_rate_snapshots"
+    __table_args__ = (
+        CheckConstraint("rate_per_usd > 0", name="ck_fx_rate_positive"),
+        Index("ix_fx_currency_effective", "currency_code", "effective_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    currency_code: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"), nullable=False
+    )
+    rate_per_usd: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    source: Mapped[str] = mapped_column(String(80), default="TRUCKER_TREASURY_ORACLE", nullable=False)
+    effective_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+
+class GlAccount(Base, TimestampMixin):
+    """US GAAP Chart of Accounts supporting bilingual reporting."""
+
+    __tablename__ = "gl_accounts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_code: Mapped[str] = mapped_column(String(16), unique=True, nullable=False, index=True)
+    name_en: Mapped[str] = mapped_column(String(160), nullable=False)
+    name_ar: Mapped[str] = mapped_column(String(160), nullable=False)
+    category: Mapped[AccountCategory] = mapped_column(
+        SAEnum(AccountCategory, name="account_category_enum"), nullable=False, index=True
+    )
+    normal_balance: Mapped[NormalBalance] = mapped_column(
+        SAEnum(NormalBalance, name="normal_balance_enum"), nullable=False
+    )
+    is_system_account: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class JournalEntry(Base):
+    """Immutable US GAAP double-entry journal header with DB-enforced balance invariant."""
+
+    __tablename__ = "journal_entries"
+    __table_args__ = (
+        CheckConstraint(
+            "total_debit_cents = total_credit_cents",
+            name="ck_journal_entry_balanced_debits_eq_credits",
+        ),
+        CheckConstraint("total_debit_cents > 0", name="ck_journal_entry_positive_total"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    entry_number: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    reference_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    reference_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    description_en: Mapped[str] = mapped_column(String(320), nullable=False)
+    description_ar: Mapped[str] = mapped_column(String(320), nullable=False)
+    status: Mapped[JournalStatus] = mapped_column(
+        SAEnum(JournalStatus, name="journal_status_enum"),
+        default=JournalStatus.POSTED,
+        nullable=False,
+    )
+    total_debit_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_credit_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    posted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+
+    lines: Mapped[list[JournalLine]] = relationship(
+        back_populates="journal_entry", cascade="all, delete-orphan"
+    )
+
+
+class JournalLine(Base):
+    """Atomic US GAAP ledger line in integer USD cents with original currency FX audit trail."""
+
+    __tablename__ = "journal_lines"
+    __table_args__ = (
+        CheckConstraint("debit_cents >= 0 AND credit_cents >= 0", name="ck_jl_non_negative"),
+        CheckConstraint(
+            "(debit_cents > 0 AND credit_cents = 0) OR (credit_cents > 0 AND debit_cents = 0)",
+            name="ck_jl_strictly_one_side_positive",
+        ),
+        Index("ix_journal_lines_account_tenant", "gl_account_id", "tenant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    journal_entry_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("journal_entries.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    gl_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("gl_accounts.id", ondelete="RESTRICT"), nullable=False
+    )
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=True
+    )
+    debit_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    credit_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+
+    # Multi-Currency Presentation Audit (USD, SAR, YER_ADEN, YER_SANAA)
+    original_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    original_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    fx_rate_to_usd: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), default=Decimal("1.000000"), nullable=False
+    )
+    memo: Mapped[str | None] = mapped_column(String(240), nullable=True)
+
+    journal_entry: Mapped[JournalEntry] = relationship(back_populates="lines")
+
+
+class CarrierSettlement(Base, TimestampMixin):
+    """Final carrier payout breakdown linking Escrow, 40% Fuel Advance, and 2.5% QuickPay."""
+
+    __tablename__ = "carrier_settlements"
+    __table_args__ = (
+        CheckConstraint("gross_freight_cents > 0", name="ck_settlement_gross_pos"),
+        CheckConstraint("net_payout_cents >= 0", name="ck_settlement_net_nonneg"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    settlement_number: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    escrow_contract_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("escrow_contracts.id", ondelete="RESTRICT"), nullable=False
+    )
+    carrier_tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    journal_entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("journal_entries.id", ondelete="RESTRICT"), nullable=True
+    )
+    gross_freight_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    platform_commission_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    fuel_advance_deduction_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    quickpay_discount_cents: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    net_payout_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payout_currency: Mapped[CurrencyCode] = mapped_column(
+        SAEnum(CurrencyCode, name="currency_code_enum"),
+        default=CurrencyCode.USD,
+        nullable=False,
+    )
+    fx_rate_applied: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), default=Decimal("1.000000"), nullable=False
+    )
+    payout_amount_local_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    is_paid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ==============================================================================
+# 7. Built-In Seed Data (Yemen & GCC Hubs + US GAAP Chart of Accounts + FX)
+# ==============================================================================
+
+
+YEMEN_GCC_HUBS_SEED: list[dict[str, Any]] = [
+    {
+        "hub_code": "YE-SAH",
+        "name_en": "Sana'a Logistics Hub",
+        "name_ar": "مركز صنعاء اللوجستي",
+        "country_iso2": "YE",
+        "region_zone": "NORTH_YEMEN",
+        "is_seaport": False,
+        "is_border_crossing": False,
+        "latitude": Decimal("15.369445"),
+        "longitude": Decimal("44.191006"),
+    },
+    {
+        "hub_code": "YE-ADE",
+        "name_en": "Aden Container Port",
+        "name_ar": "ميناء عدن للحاويات",
+        "country_iso2": "YE",
+        "region_zone": "SOUTH_YEMEN",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("12.785497"),
+        "longitude": Decimal("45.018654"),
+    },
+    {
+        "hub_code": "YE-HOD",
+        "name_en": "Al Hudaydah Red Sea Port",
+        "name_ar": "ميناء الحديدة البحري",
+        "country_iso2": "YE",
+        "region_zone": "RED_SEA_COAST",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("14.797971"),
+        "longitude": Decimal("42.954517"),
+    },
+    {
+        "hub_code": "YE-TAI",
+        "name_en": "Taiz Industrial Corridor",
+        "name_ar": "ممر تعز الصناعي",
+        "country_iso2": "YE",
+        "region_zone": "CENTRAL_YEMEN",
+        "is_seaport": False,
+        "is_border_crossing": False,
+        "latitude": Decimal("13.577890"),
+        "longitude": Decimal("44.017799"),
+    },
+    {
+        "hub_code": "YE-RIY",
+        "name_en": "Al Mukalla Hadramout Port",
+        "name_ar": "ميناء المكلا حضرموت",
+        "country_iso2": "YE",
+        "region_zone": "EAST_YEMEN",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("14.542480"),
+        "longitude": Decimal("49.124241"),
+    },
+    {
+        "hub_code": "YE-MAR",
+        "name_en": "Marib Energy & Freight Hub",
+        "name_ar": "مركز مأرب للطاقة والشحن",
+        "country_iso2": "YE",
+        "region_zone": "EAST_YEMEN",
+        "is_seaport": False,
+        "is_border_crossing": False,
+        "latitude": Decimal("15.454200"),
+        "longitude": Decimal("45.326900"),
+    },
+    {
+        "hub_code": "YE-WAD",
+        "name_en": "Al Wadeeah Land Border (YE-SA)",
+        "name_ar": "منفذ الوديعة البري",
+        "country_iso2": "YE",
+        "region_zone": "BORDER_KSA",
+        "is_seaport": False,
+        "is_border_crossing": True,
+        "latitude": Decimal("16.952200"),
+        "longitude": Decimal("47.068900"),
+    },
+    {
+        "hub_code": "YE-SHN",
+        "name_en": "Shahn Land Border (YE-OM)",
+        "name_ar": "منفذ شحن البري",
+        "country_iso2": "YE",
+        "region_zone": "BORDER_OMAN",
+        "is_seaport": False,
+        "is_border_crossing": True,
+        "latitude": Decimal("17.775100"),
+        "longitude": Decimal("52.495600"),
+    },
+    {
+        "hub_code": "SA-RUH",
+        "name_en": "Riyadh Dry Port & Freight Hub",
+        "name_ar": "الميناء الجاف بالرياض",
+        "country_iso2": "SA",
+        "region_zone": "GCC_CENTRAL",
+        "is_seaport": False,
+        "is_border_crossing": False,
+        "latitude": Decimal("24.640830"),
+        "longitude": Decimal("46.772780"),
+    },
+    {
+        "hub_code": "SA-JED",
+        "name_en": "Jeddah Islamic Port",
+        "name_ar": "ميناء جدة الإسلامي",
+        "country_iso2": "SA",
+        "region_zone": "GCC_WEST",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("21.485811"),
+        "longitude": Decimal("39.192505"),
+    },
+    {
+        "hub_code": "OM-SLL",
+        "name_en": "Port of Salalah Free Zone",
+        "name_ar": "ميناء صلالة والمنطقة الحرة",
+        "country_iso2": "OM",
+        "region_zone": "GCC_SOUTH",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("16.956200"),
+        "longitude": Decimal("54.006700"),
+    },
+    {
+        "hub_code": "AE-DXB",
+        "name_en": "Dubai Jebel Ali Port",
+        "name_ar": "ميناء جبل علي دبي",
+        "country_iso2": "AE",
+        "region_zone": "GCC_EAST",
+        "is_seaport": True,
+        "is_border_crossing": False,
+        "latitude": Decimal("25.008500"),
+        "longitude": Decimal("55.060900"),
+    },
+]
+
+GAAP_COA_SEED: list[tuple[str, str, str, AccountCategory, NormalBalance]] = [
+    ("1000", "Operating Cash — USD Treasury", "النقد التشغيلي - الخزينة بالدولار", AccountCategory.ASSET, NormalBalance.DEBIT),
+    ("1010", "Escrow Trust Cash Account", "حساب أمانة الضمان المالي", AccountCategory.ASSET, NormalBalance.DEBIT),
+    ("1100", "Accounts Receivable — Shippers", "ذمم مدينة - الشاحنون", AccountCategory.ASSET, NormalBalance.DEBIT),
+    ("1200", "Carrier Fuel Advances Receivable (40% Cap)", "سلف وقود الناقلين المدينة", AccountCategory.ASSET, NormalBalance.DEBIT),
+    ("2000", "Accounts Payable — Carriers & Drivers", "ذمم دائنة - الناقلون والسائقون", AccountCategory.LIABILITY, NormalBalance.CREDIT),
+    ("2100", "Shipper Escrow Deposit Liability", "التزام ودائع ضمان الشاحنين", AccountCategory.LIABILITY, NormalBalance.CREDIT),
+    ("2200", "VAT & Customs Clearing Payable", "ضريبة القيمة المضافة والتخليص الجمركي", AccountCategory.LIABILITY, NormalBalance.CREDIT),
+    ("3000", "Owner Equity & Retained Earnings", "حقوق الملكية والأرباح المبقاة", AccountCategory.EQUITY, NormalBalance.CREDIT),
+    ("4000", "Marketplace Freight Commission Revenue", "إيرادات عمولة سوق الشحن", AccountCategory.REVENUE, NormalBalance.CREDIT),
+    ("4010", "QuickPay Instant Settlement Fee Revenue (2.5%)", "إيرادات رسوم السداد السريع 2.5%", AccountCategory.REVENUE, NormalBalance.CREDIT),
+    ("4020", "Direct Truck Rental Platform Revenue", "إيرادات منصة تأجير الشاحنات المباشر", AccountCategory.REVENUE, NormalBalance.CREDIT),
+    ("4030", "WMS Storage & Fulfillment Revenue", "إيرادات التخزين وإدارة المستودعات", AccountCategory.REVENUE, NormalBalance.CREDIT),
+    ("5000", "Carrier Linehaul Settlement Expense", "تكلفة نقل الناقلين", AccountCategory.EXPENSE, NormalBalance.DEBIT),
+    ("5100", "FX Conversion & Treasury Spread Expense", "مصروفات فروقات العملة والتحويل", AccountCategory.EXPENSE, NormalBalance.DEBIT),
+]
+
+
+# ==============================================================================
+# 8. Async Engine, Session Factory & One-Command Database Bootstrap
+# ==============================================================================
+
+
+def get_database_url() -> str:
+    """Resolve async PostgreSQL DSN from environment."""
+    return os.getenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://trucker_admin:trucker_dev_password_change_me@localhost:5432/trucker_os",
+    )
+
+
+def create_engine_from_env() -> AsyncEngine:
+    """Build pooled SQLAlchemy 2.0 AsyncEngine configured for PostgreSQL/asyncpg."""
+    return create_async_engine(
+        get_database_url(),
+        echo=os.getenv("SQL_ECHO", "false").lower() == "true",
+        pool_size=int(os.getenv("DATABASE_POOL_SIZE", "20")),
+        max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "10")),
+        pool_pre_ping=True,
+    )
+
+
+engine: AsyncEngine = create_engine_from_env()
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autoflush=False,
+)
+
+
+async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
+    """FastAPI dependency yielding an async database session."""
+    async with AsyncSessionLocal() as session:
+        yield session
+
+
+async def bootstrap_database(target_engine: AsyncEngine | None = None) -> None:
+    """Enable PostGIS + TimescaleDB, create tables, convert GPS table to hypertable, and seed reference data."""
+    active_engine = target_engine or engine
+
+    async with active_engine.begin() as conn:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;"))
+        await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(
+            text(
+                "SELECT create_hypertable("
+                "'gps_telemetry_pings', 'recorded_at', "
+                "if_not_exists => TRUE, migrate_data => TRUE);"
+            )
+        )
+
+    session_factory = async_sessionmaker(bind=active_engine, class_=AsyncSession, expire_on_commit=False)
+    async with session_factory() as session:
+        # Seed 12 Yemen & GCC Logistics Hubs idempotently
+        existing_hubs = set((await session.scalars(select(LogisticsHub.hub_code))).all())
+        for hub in YEMEN_GCC_HUBS_SEED:
+            if hub["hub_code"] not in existing_hubs:
+                wkt_point = f"SRID=4326;POINT({hub['longitude']} {hub['latitude']})"
+                session.add(LogisticsHub(**hub, location=wkt_point))
+
+        # Seed US GAAP Chart of Accounts idempotently
+        existing_accounts = set((await session.scalars(select(GlAccount.account_code))).all())
+        for code, name_en, name_ar, category, normal_bal in GAAP_COA_SEED:
+            if code not in existing_accounts:
+                session.add(
+                    GlAccount(
+                        account_code=code,
+                        name_en=name_en,
+                        name_ar=name_ar,
+                        category=category,
+                        normal_balance=normal_bal,
+                        is_system_account=True,
+                        is_active=True,
+                    )
+                )
+
+        # Seed initial multi-currency FX snapshots if none exist
+        existing_fx = await session.scalar(select(FxRateSnapshot.id).limit(1))
+        if existing_fx is None:
+            initial_fx: list[tuple[CurrencyCode, str]] = [
+                (CurrencyCode.USD, os.getenv("FX_RATE_USD_TO_USD", "1.000000")),
+                (CurrencyCode.SAR, os.getenv("FX_RATE_USD_TO_SAR", "3.750000")),
+                (CurrencyCode.YER_ADEN, os.getenv("FX_RATE_USD_TO_YER_ADEN", "2050.000000")),
+                (CurrencyCode.YER_SANAA, os.getenv("FX_RATE_USD_TO_YER_SANAA", "535.000000")),
+            ]
+            for curr, rate_str in initial_fx:
+                session.add(
+                    FxRateSnapshot(
+                        currency_code=curr,
+                        rate_per_usd=Decimal(rate_str),
+                        source="PHASE_1_ENV_BOOTSTRAP",
+                    )
+                )
+
+        await session.commit()

@@ -1,0 +1,797 @@
+"""Trucker OS (trucker-ye.online) — Phase 2 US GAAP Double-Entry Accounting Service.
+
+Enforces:
+- All monetary ledger storage in integer USD cents (BIGINT)
+- Strict double-entry balance invariant: SUM(debit_cents) == SUM(credit_cents)
+- Idempotent journal posting and immutable GAAP reversal entries
+- Escrow deposit funding, 40% Fuel Advance cap disbursement, 2.5% QuickPay fee settlement
+- Direct truck rental revenue & carrier payable splits
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Final
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from apps.api_python.currency_and_accounting_v2 import (
+    MultiCurrencyFxService,
+    format_currency_from_usd_cents,
+    usd_cents_to_local_minor,
+)
+from apps.api_python.models import (
+    CarrierSettlement,
+    CurrencyCode,
+    EscrowContract,
+    EscrowStatus,
+    GlAccount,
+    JournalEntry,
+    JournalLine,
+    JournalStatus,
+    LocaleCode,
+    RentalStatus,
+    TruckRentalBooking,
+)
+
+
+# ==============================================================================
+# US GAAP Account Constants & Basis Point Controls
+# ==============================================================================
+
+GL_OPERATING_CASH: Final[str] = "1000"
+GL_ESCROW_TRUST_CASH: Final[str] = "1010"
+GL_ACCOUNTS_RECEIVABLE: Final[str] = "1100"
+GL_FUEL_ADVANCES_RECEIVABLE: Final[str] = "1200"
+GL_CARRIER_PAYABLES: Final[str] = "2000"
+GL_SHIPPER_ESCROW_LIABILITY: Final[str] = "2100"
+GL_FREIGHT_COMMISSION_REVENUE: Final[str] = "4000"
+GL_QUICKPAY_FEE_REVENUE: Final[str] = "4010"
+GL_TRUCK_RENTAL_REVENUE: Final[str] = "4020"
+
+DEFAULT_COMMISSION_BPS: Final[int] = int(os.getenv("DEFAULT_PLATFORM_COMMISSION_BPS", "500"))
+QUICKPAY_DISCOUNT_BPS: Final[int] = int(os.getenv("QUICKPAY_DISCOUNT_BPS", "250"))
+FUEL_ADVANCE_MAX_BPS: Final[int] = int(os.getenv("FUEL_ADVANCE_MAX_BPS", "4000"))
+
+
+# ==============================================================================
+# Domain Accounting Exceptions
+# ==============================================================================
+
+
+class AccountingError(ValueError):
+    """Base exception for US GAAP ledger violations."""
+
+
+class UnbalancedJournalError(AccountingError):
+    """Raised whenever SUM(debit_cents) != SUM(credit_cents) or entry total <= 0."""
+
+
+class FuelAdvanceCapExceededError(AccountingError):
+    """Raised when requested fuel advance exceeds the 40% gross freight cap."""
+
+
+class InvalidSettlementStateError(AccountingError):
+    """Raised when an escrow or rental transition violates lifecycle rules."""
+
+
+class AccountNotFoundError(AccountingError):
+    """Raised when a required GL account code is absent from gl_accounts."""
+
+
+# ==============================================================================
+# Pydantic v2 Request / Response Contracts
+# ==============================================================================
+
+
+class JournalLineInput(BaseModel):
+    """Single atomic debit or credit instruction in integer USD cents."""
+
+    account_code: str = Field(..., min_length=4, max_length=16)
+    debit_cents: int = Field(default=0, ge=0)
+    credit_cents: int = Field(default=0, ge=0)
+    tenant_id: uuid.UUID | None = None
+    memo: str | None = Field(default=None, max_length=240)
+
+    @model_validator(mode="after")
+    def validate_single_sided_positive(self) -> JournalLineInput:
+        if (self.debit_cents > 0 and self.credit_cents > 0) or (
+            self.debit_cents == 0 and self.credit_cents == 0
+        ):
+            raise ValueError(
+                "Each journal line must have either debit_cents > 0 OR credit_cents > 0, never both."
+            )
+        return self
+
+
+class JournalLineDTO(BaseModel):
+    """Serialized double-entry journal line with original currency audit metadata."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    account_code: str
+    account_name_en: str
+    account_name_ar: str
+    tenant_id: uuid.UUID | None
+    debit_cents: int
+    credit_cents: int
+    original_currency: CurrencyCode
+    original_amount_minor: int
+    fx_rate_to_usd: Decimal
+    memo: str | None
+
+
+class JournalEntryDTO(BaseModel):
+    """Serialized US GAAP journal entry verifying balanced totals."""
+
+    id: uuid.UUID
+    entry_number: str
+    idempotency_key: str
+    reference_type: str
+    reference_id: uuid.UUID
+    description_en: str
+    description_ar: str
+    status: JournalStatus
+    total_debit_cents: int
+    total_credit_cents: int
+    is_balanced: bool
+    posted_at: datetime
+    lines: list[JournalLineDTO]
+
+
+class EscrowSplitBreakdown(BaseModel):
+    """Deterministic integer USD-cent split for freight escrow, 40% fuel advance, and 2.5% QuickPay."""
+
+    gross_amount_cents: int
+    platform_commission_bps: int
+    platform_commission_cents: int
+    max_fuel_advance_cents: int
+    fuel_advance_cents: int
+    quickpay_elected: bool
+    quickpay_fee_bps: int
+    quickpay_fee_cents: int
+    carrier_net_payout_cents: int
+    sum_check_cents: int
+    is_exact_conservation: bool
+
+
+class CarrierSettlementDTO(BaseModel):
+    """Carrier settlement record returned after escrow release."""
+
+    settlement_number: str
+    escrow_contract_id: uuid.UUID
+    carrier_tenant_id: uuid.UUID
+    journal_entry_id: uuid.UUID
+    gross_freight_cents: int
+    platform_commission_cents: int
+    fuel_advance_deduction_cents: int
+    quickpay_discount_cents: int
+    net_payout_cents: int
+    payout_currency: CurrencyCode
+    fx_rate_applied: Decimal
+    payout_amount_local_minor: int
+    display_net_payout_en: str
+    display_net_payout_ar: str
+    journal_entry: JournalEntryDTO
+
+
+# ==============================================================================
+# Pure Deterministic Escrow Split Math (Zero Floating-Point Rounding Drift)
+# ==============================================================================
+
+
+def calculate_escrow_split(
+    gross_amount_cents: int,
+    platform_commission_bps: int = DEFAULT_COMMISSION_BPS,
+    fuel_advance_cents: int = 0,
+    quickpay_elected: bool = False,
+    quickpay_fee_bps: int = QUICKPAY_DISCOUNT_BPS,
+) -> EscrowSplitBreakdown:
+    """Calculate exact integer-cent Escrow, 40% Fuel Advance cap, and 2.5% QuickPay splits."""
+    if gross_amount_cents <= 0:
+        raise AccountingError("gross_amount_cents must be strictly positive.")
+    if not (0 <= platform_commission_bps <= 5000):
+        raise AccountingError("platform_commission_bps must be between 0 and 5000 (50%).")
+    if fuel_advance_cents < 0:
+        raise AccountingError("fuel_advance_cents cannot be negative.")
+    if not (0 <= quickpay_fee_bps <= 1000):
+        raise AccountingError("quickpay_fee_bps must be between 0 and 1000 (10%).")
+
+    max_fuel_advance_cents = (gross_amount_cents * FUEL_ADVANCE_MAX_BPS) // 10_000
+    if fuel_advance_cents > max_fuel_advance_cents:
+        raise FuelAdvanceCapExceededError(
+            f"Requested fuel advance ({fuel_advance_cents} cents) exceeds the 40% cap "
+            f"({max_fuel_advance_cents} cents) for gross freight {gross_amount_cents} cents."
+        )
+
+    platform_commission_cents = (gross_amount_cents * platform_commission_bps) // 10_000
+    carrier_gross_entitlement_cents = gross_amount_cents - platform_commission_cents
+
+    quickpay_fee_cents = (
+        (carrier_gross_entitlement_cents * quickpay_fee_bps) // 10_000
+        if quickpay_elected
+        else 0
+    )
+
+    carrier_net_payout_cents = (
+        carrier_gross_entitlement_cents - fuel_advance_cents - quickpay_fee_cents
+    )
+    if carrier_net_payout_cents < 0:
+        raise AccountingError(
+            "Deductions (commission + fuel advance + QuickPay fee) exceed gross freight amount."
+        )
+
+    sum_check_cents = (
+        platform_commission_cents
+        + fuel_advance_cents
+        + quickpay_fee_cents
+        + carrier_net_payout_cents
+    )
+    return EscrowSplitBreakdown(
+        gross_amount_cents=gross_amount_cents,
+        platform_commission_bps=platform_commission_bps,
+        platform_commission_cents=platform_commission_cents,
+        max_fuel_advance_cents=max_fuel_advance_cents,
+        fuel_advance_cents=fuel_advance_cents,
+        quickpay_elected=quickpay_elected,
+        quickpay_fee_bps=quickpay_fee_bps if quickpay_elected else 0,
+        quickpay_fee_cents=quickpay_fee_cents,
+        carrier_net_payout_cents=carrier_net_payout_cents,
+        sum_check_cents=sum_check_cents,
+        is_exact_conservation=sum_check_cents == gross_amount_cents,
+    )
+
+
+def _generate_doc_number(prefix: str) -> str:
+    """Create collision-resistant human-readable accounting document numbers."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    suffix = secrets.token_hex(3).upper()
+    return f"{prefix}-{stamp}-{suffix}"
+
+
+# ==============================================================================
+# Async US GAAP Double-Entry Accounting Engine
+# ==============================================================================
+
+
+class AccountingService:
+    """Transactional double-entry US GAAP service operating strictly in integer USD cents."""
+
+    @staticmethod
+    async def _resolve_gl_accounts(
+        session: AsyncSession,
+        account_codes: set[str],
+    ) -> dict[str, GlAccount]:
+        """Load and validate all required GL accounts in a single query."""
+        stmt = select(GlAccount).where(
+            GlAccount.account_code.in_(account_codes),
+            GlAccount.is_active.is_(True),
+        )
+        accounts = (await session.scalars(stmt)).all()
+        by_code = {acc.account_code: acc for acc in accounts}
+        missing = account_codes - set(by_code.keys())
+        if missing:
+            raise AccountNotFoundError(
+                f"Required US GAAP account codes missing or inactive: {sorted(missing)}"
+            )
+        return by_code
+
+    @staticmethod
+    async def _serialize_journal_entry(
+        session: AsyncSession,
+        entry: JournalEntry,
+    ) -> JournalEntryDTO:
+        """Load journal entry lines with GL account titles into a clean DTO."""
+        stmt = (
+            select(JournalLine, GlAccount)
+            .join(GlAccount, GlAccount.id == JournalLine.gl_account_id)
+            .where(JournalLine.journal_entry_id == entry.id)
+        )
+        rows = (await session.execute(stmt)).all()
+        line_dtos = [
+            JournalLineDTO(
+                id=line.id,
+                account_code=acc.account_code,
+                account_name_en=acc.name_en,
+                account_name_ar=acc.name_ar,
+                tenant_id=line.tenant_id,
+                debit_cents=line.debit_cents,
+                credit_cents=line.credit_cents,
+                original_currency=line.original_currency,
+                original_amount_minor=line.original_amount_minor,
+                fx_rate_to_usd=line.fx_rate_to_usd,
+                memo=line.memo,
+            )
+            for line, acc in rows
+        ]
+        return JournalEntryDTO(
+            id=entry.id,
+            entry_number=entry.entry_number,
+            idempotency_key=entry.idempotency_key,
+            reference_type=entry.reference_type,
+            reference_id=entry.reference_id,
+            description_en=entry.description_en,
+            description_ar=entry.description_ar,
+            status=entry.status,
+            total_debit_cents=entry.total_debit_cents,
+            total_credit_cents=entry.total_credit_cents,
+            is_balanced=entry.total_debit_cents == entry.total_credit_cents,
+            posted_at=entry.posted_at,
+            lines=line_dtos,
+        )
+
+    @classmethod
+    async def post_journal_entry(
+        cls,
+        session: AsyncSession,
+        *,
+        idempotency_key: str,
+        reference_type: str,
+        reference_id: uuid.UUID,
+        description_en: str,
+        description_ar: str,
+        lines: list[JournalLineInput],
+        original_currency: CurrencyCode = CurrencyCode.USD,
+        created_by_user_id: uuid.UUID | None = None,
+    ) -> JournalEntryDTO:
+        """Validate, balance-check, and persist an immutable US GAAP double-entry journal."""
+        existing = await session.scalar(
+            select(JournalEntry).where(JournalEntry.idempotency_key == idempotency_key)
+        )
+        if existing is not None:
+            return await cls._serialize_journal_entry(session, existing)
+
+        if len(lines) < 2:
+            raise UnbalancedJournalError(
+                "A double-entry journal requires at least two balanced lines."
+            )
+
+        total_debit_cents = sum(line.debit_cents for line in lines)
+        total_credit_cents = sum(line.credit_cents for line in lines)
+
+        if total_debit_cents <= 0 or total_debit_cents != total_credit_cents:
+            raise UnbalancedJournalError(
+                f"Journal entry out of balance: SUM(debit_cents)={total_debit_cents} "
+                f"!= SUM(credit_cents)={total_credit_cents}."
+            )
+
+        gl_accounts = await cls._resolve_gl_accounts(
+            session, {line.account_code for line in lines}
+        )
+        fx_snapshot = await MultiCurrencyFxService.get_latest_rate_snapshot(
+            session, original_currency
+        )
+
+        entry = JournalEntry(
+            entry_number=_generate_doc_number("JE"),
+            idempotency_key=idempotency_key,
+            reference_type=reference_type,
+            reference_id=reference_id,
+            description_en=description_en,
+            description_ar=description_ar,
+            status=JournalStatus.POSTED,
+            total_debit_cents=total_debit_cents,
+            total_credit_cents=total_credit_cents,
+            created_by_user_id=created_by_user_id,
+            posted_at=datetime.now(timezone.utc),
+        )
+        session.add(entry)
+        await session.flush()
+
+        for line in lines:
+            usd_amount = line.debit_cents if line.debit_cents > 0 else line.credit_cents
+            local_minor = usd_cents_to_local_minor(
+                usd_amount, original_currency, fx_snapshot.rate_per_usd
+            )
+            session.add(
+                JournalLine(
+                    journal_entry_id=entry.id,
+                    gl_account_id=gl_accounts[line.account_code].id,
+                    tenant_id=line.tenant_id,
+                    debit_cents=line.debit_cents,
+                    credit_cents=line.credit_cents,
+                    original_currency=original_currency,
+                    original_amount_minor=local_minor,
+                    fx_rate_to_usd=fx_snapshot.rate_per_usd,
+                    memo=line.memo,
+                )
+            )
+
+        await session.flush()
+        return await cls._serialize_journal_entry(session, entry)
+
+    @classmethod
+    async def fund_escrow_deposit(
+        cls,
+        session: AsyncSession,
+        *,
+        escrow_id: uuid.UUID,
+        funding_currency: CurrencyCode = CurrencyCode.USD,
+        actor_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> JournalEntryDTO:
+        """Record shipper escrow funding: DR 1010 Escrow Trust Cash / CR 2100 Shipper Escrow Liability."""
+        escrow = await session.scalar(
+            select(EscrowContract).where(EscrowContract.id == escrow_id).with_for_update()
+        )
+        if escrow is None:
+            raise InvalidSettlementStateError(f"Escrow contract {escrow_id} not found.")
+        if escrow.status not in {EscrowStatus.PENDING_DEPOSIT, EscrowStatus.FUNDED}:
+            raise InvalidSettlementStateError(
+                f"Cannot fund escrow in status {escrow.status.value}."
+            )
+
+        idem_key = idempotency_key or f"escrow:fund:{escrow.id}"
+        journal = await cls.post_journal_entry(
+            session,
+            idempotency_key=idem_key,
+            reference_type="ESCROW_DEPOSIT",
+            reference_id=escrow.id,
+            description_en=f"Shipper escrow deposit funded for shipment {escrow.shipment_id}",
+            description_ar=f"تمويل وديعة الضمان للشحنة {escrow.shipment_id}",
+            original_currency=funding_currency,
+            created_by_user_id=actor_user_id,
+            lines=[
+                JournalLineInput(
+                    account_code=GL_ESCROW_TRUST_CASH,
+                    debit_cents=escrow.gross_amount_cents,
+                    tenant_id=escrow.shipper_tenant_id,
+                    memo="Escrow cash receipt into trust account",
+                ),
+                JournalLineInput(
+                    account_code=GL_SHIPPER_ESCROW_LIABILITY,
+                    credit_cents=escrow.gross_amount_cents,
+                    tenant_id=escrow.shipper_tenant_id,
+                    memo="Deferred shipper escrow obligation",
+                ),
+            ],
+        )
+
+        if escrow.status == EscrowStatus.PENDING_DEPOSIT:
+            escrow.status = EscrowStatus.FUNDED
+            escrow.funded_at = datetime.now(timezone.utc)
+            await session.flush()
+
+        return journal
+
+    @classmethod
+    async def disburse_fuel_advance(
+        cls,
+        session: AsyncSession,
+        *,
+        escrow_id: uuid.UUID,
+        advance_cents: int,
+        payout_currency: CurrencyCode = CurrencyCode.USD,
+        actor_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> JournalEntryDTO:
+        """Disburse up to 40% fuel advance to carrier: DR 1200 Fuel Advances Receivable / CR 1010 Escrow Cash."""
+        escrow = await session.scalar(
+            select(EscrowContract).where(EscrowContract.id == escrow_id).with_for_update()
+        )
+        if escrow is None:
+            raise InvalidSettlementStateError(f"Escrow contract {escrow_id} not found.")
+        if escrow.status not in {EscrowStatus.FUNDED, EscrowStatus.FUEL_ADVANCE_DISBURSED}:
+            raise InvalidSettlementStateError(
+                f"Fuel advance requires FUNDED escrow; current status is {escrow.status.value}."
+            )
+        if advance_cents <= 0:
+            raise AccountingError("advance_cents must be strictly positive.")
+
+        cumulative_advance = escrow.fuel_advance_cents + advance_cents
+        max_allowed = (escrow.gross_amount_cents * FUEL_ADVANCE_MAX_BPS) // 10_000
+        if cumulative_advance > max_allowed:
+            raise FuelAdvanceCapExceededError(
+                f"Cumulative fuel advance ({cumulative_advance} cents) exceeds 40% limit ({max_allowed} cents)."
+            )
+
+        idem_key = idempotency_key or f"escrow:fuel-advance:{escrow.id}:{cumulative_advance}"
+        journal = await cls.post_journal_entry(
+            session,
+            idempotency_key=idem_key,
+            reference_type="FUEL_ADVANCE",
+            reference_id=escrow.id,
+            description_en=f"Carrier fuel advance disbursed ({advance_cents} USD cents) for escrow {escrow.id}",
+            description_ar=f"صرف سلفة وقود للناقل ({advance_cents} سنت دولار) لعقد الضمان {escrow.id}",
+            original_currency=payout_currency,
+            created_by_user_id=actor_user_id,
+            lines=[
+                JournalLineInput(
+                    account_code=GL_FUEL_ADVANCES_RECEIVABLE,
+                    debit_cents=advance_cents,
+                    tenant_id=escrow.carrier_tenant_id,
+                    memo="40%-capped carrier fuel advance receivable",
+                ),
+                JournalLineInput(
+                    account_code=GL_ESCROW_TRUST_CASH,
+                    credit_cents=advance_cents,
+                    tenant_id=escrow.carrier_tenant_id,
+                    memo="Trust cash disbursement for driver fuel advance",
+                ),
+            ],
+        )
+
+        escrow.fuel_advance_requested = True
+        escrow.fuel_advance_cents = cumulative_advance
+        escrow.status = EscrowStatus.FUEL_ADVANCE_DISBURSED
+        await session.flush()
+        return journal
+
+    @classmethod
+    async def settle_escrow_and_release_carrier_payout(
+        cls,
+        session: AsyncSession,
+        *,
+        escrow_id: uuid.UUID,
+        quickpay_elected: bool = False,
+        payout_currency: CurrencyCode = CurrencyCode.USD,
+        actor_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> CarrierSettlementDTO:
+        """Release escrow upon POD verification with balanced US GAAP commission, fuel recovery, and QuickPay lines."""
+        escrow = await session.scalar(
+            select(EscrowContract).where(EscrowContract.id == escrow_id).with_for_update()
+        )
+        if escrow is None:
+            raise InvalidSettlementStateError(f"Escrow contract {escrow_id} not found.")
+        if escrow.status not in {EscrowStatus.FUNDED, EscrowStatus.FUEL_ADVANCE_DISBURSED}:
+            raise InvalidSettlementStateError(
+                f"Cannot settle escrow in status {escrow.status.value}."
+            )
+
+        split = calculate_escrow_split(
+            gross_amount_cents=escrow.gross_amount_cents,
+            platform_commission_bps=escrow.platform_commission_bps,
+            fuel_advance_cents=escrow.fuel_advance_cents,
+            quickpay_elected=quickpay_elected,
+            quickpay_fee_bps=escrow.quickpay_fee_bps or QUICKPAY_DISCOUNT_BPS,
+        )
+
+        journal_lines: list[JournalLineInput] = [
+            JournalLineInput(
+                account_code=GL_SHIPPER_ESCROW_LIABILITY,
+                debit_cents=split.gross_amount_cents,
+                tenant_id=escrow.shipper_tenant_id,
+                memo="Release shipper escrow deposit upon POD verification",
+            )
+        ]
+
+        if split.platform_commission_cents > 0:
+            journal_lines.append(
+                JournalLineInput(
+                    account_code=GL_FREIGHT_COMMISSION_REVENUE,
+                    credit_cents=split.platform_commission_cents,
+                    tenant_id=escrow.shipper_tenant_id,
+                    memo=f"Marketplace freight commission ({split.platform_commission_bps} bps)",
+                )
+            )
+
+        if split.fuel_advance_cents > 0:
+            journal_lines.append(
+                JournalLineInput(
+                    account_code=GL_FUEL_ADVANCES_RECEIVABLE,
+                    credit_cents=split.fuel_advance_cents,
+                    tenant_id=escrow.carrier_tenant_id,
+                    memo="Recovery of prior carrier fuel advance (40% cap)",
+                )
+            )
+
+        if split.quickpay_fee_cents > 0:
+            journal_lines.append(
+                JournalLineInput(
+                    account_code=GL_QUICKPAY_FEE_REVENUE,
+                    credit_cents=split.quickpay_fee_cents,
+                    tenant_id=escrow.carrier_tenant_id,
+                    memo="QuickPay instant settlement fee (2.5%)",
+                )
+            )
+
+        if split.carrier_net_payout_cents > 0:
+            journal_lines.append(
+                JournalLineInput(
+                    account_code=GL_CARRIER_PAYABLES,
+                    credit_cents=split.carrier_net_payout_cents,
+                    tenant_id=escrow.carrier_tenant_id,
+                    memo="Net carrier settlement payable",
+                )
+            )
+
+        idem_key = idempotency_key or f"escrow:settle:{escrow.id}"
+        journal = await cls.post_journal_entry(
+            session,
+            idempotency_key=idem_key,
+            reference_type="ESCROW_SETTLEMENT",
+            reference_id=escrow.id,
+            description_en=(
+                f"Freight escrow settlement for shipment {escrow.shipment_id} "
+                f"(QuickPay={'Yes' if quickpay_elected else 'No'})"
+            ),
+            description_ar=(
+                f"تسوية ضمان الشحنة {escrow.shipment_id} "
+                f"(السداد السريع={'نعم' if quickpay_elected else 'لا'})"
+            ),
+            original_currency=payout_currency,
+            created_by_user_id=actor_user_id,
+            lines=journal_lines,
+        )
+
+        fx_dto = await MultiCurrencyFxService.get_latest_rate_snapshot(session, payout_currency)
+        local_payout_minor = usd_cents_to_local_minor(
+            split.carrier_net_payout_cents, payout_currency, fx_dto.rate_per_usd
+        )
+
+        escrow.platform_commission_cents = split.platform_commission_cents
+        escrow.quickpay_elected = quickpay_elected
+        escrow.quickpay_fee_cents = split.quickpay_fee_cents
+        escrow.carrier_net_payout_cents = split.carrier_net_payout_cents
+        escrow.settlement_currency = payout_currency
+        escrow.status = EscrowStatus.RELEASED_TO_CARRIER
+        escrow.released_at = datetime.now(timezone.utc)
+
+        settlement = CarrierSettlement(
+            settlement_number=_generate_doc_number("STL"),
+            escrow_contract_id=escrow.id,
+            carrier_tenant_id=escrow.carrier_tenant_id,
+            journal_entry_id=journal.id,
+            gross_freight_cents=split.gross_amount_cents,
+            platform_commission_cents=split.platform_commission_cents,
+            fuel_advance_deduction_cents=split.fuel_advance_cents,
+            quickpay_discount_cents=split.quickpay_fee_cents,
+            net_payout_cents=split.carrier_net_payout_cents,
+            payout_currency=payout_currency,
+            fx_rate_applied=fx_dto.rate_per_usd,
+            payout_amount_local_minor=local_payout_minor,
+            is_paid=quickpay_elected,
+            paid_at=datetime.now(timezone.utc) if quickpay_elected else None,
+        )
+        session.add(settlement)
+        await session.flush()
+
+        return CarrierSettlementDTO(
+            settlement_number=settlement.settlement_number,
+            escrow_contract_id=settlement.escrow_contract_id,
+            carrier_tenant_id=settlement.carrier_tenant_id,
+            journal_entry_id=journal.id,
+            gross_freight_cents=settlement.gross_freight_cents,
+            platform_commission_cents=settlement.platform_commission_cents,
+            fuel_advance_deduction_cents=settlement.fuel_advance_deduction_cents,
+            quickpay_discount_cents=settlement.quickpay_discount_cents,
+            net_payout_cents=settlement.net_payout_cents,
+            payout_currency=payout_currency,
+            fx_rate_applied=fx_dto.rate_per_usd,
+            payout_amount_local_minor=local_payout_minor,
+            display_net_payout_en=format_currency_from_usd_cents(
+                settlement.net_payout_cents, payout_currency, fx_dto.rate_per_usd, LocaleCode.EN
+            ),
+            display_net_payout_ar=format_currency_from_usd_cents(
+                settlement.net_payout_cents, payout_currency, fx_dto.rate_per_usd, LocaleCode.AR
+            ),
+            journal_entry=journal,
+        )
+
+    @classmethod
+    async def post_direct_truck_rental_settlement(
+        cls,
+        session: AsyncSession,
+        *,
+        rental_id: uuid.UUID,
+        payment_currency: CurrencyCode = CurrencyCode.USD,
+        actor_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> JournalEntryDTO:
+        """Post Pillar 2 direct truck charter revenue split: DR 1000 Cash / CR 4020 Rental Revenue + CR 2000 Carrier Payable."""
+        rental = await session.scalar(
+            select(TruckRentalBooking).where(TruckRentalBooking.id == rental_id).with_for_update()
+        )
+        if rental is None:
+            raise InvalidSettlementStateError(f"Truck rental booking {rental_id} not found.")
+        if rental.status == RentalStatus.CANCELLED:
+            raise InvalidSettlementStateError("Cannot settle a cancelled truck rental booking.")
+
+        carrier_share_cents = rental.total_rental_cents - rental.platform_fee_cents
+        if carrier_share_cents <= 0:
+            raise AccountingError("Direct truck rental platform fee cannot exceed total rental value.")
+
+        idem_key = idempotency_key or f"rental:settle:{rental.id}"
+        journal = await cls.post_journal_entry(
+            session,
+            idempotency_key=idem_key,
+            reference_type="TRUCK_RENTAL",
+            reference_id=rental.id,
+            description_en=f"Direct truck charter settlement {rental.booking_code} ({rental.rental_days} days)",
+            description_ar=f"تسوية تأجير الشاحنة المباشر {rental.booking_code} ({rental.rental_days} أيام)",
+            original_currency=payment_currency,
+            created_by_user_id=actor_user_id,
+            lines=[
+                JournalLineInput(
+                    account_code=GL_OPERATING_CASH,
+                    debit_cents=rental.total_rental_cents,
+                    tenant_id=rental.shipper_tenant_id,
+                    memo="Shipper charter payment received",
+                ),
+                JournalLineInput(
+                    account_code=GL_TRUCK_RENTAL_REVENUE,
+                    credit_cents=rental.platform_fee_cents,
+                    tenant_id=rental.shipper_tenant_id,
+                    memo="Direct truck rental platform revenue",
+                ),
+                JournalLineInput(
+                    account_code=GL_CARRIER_PAYABLES,
+                    credit_cents=carrier_share_cents,
+                    tenant_id=rental.carrier_tenant_id,
+                    memo="Carrier direct charter payable",
+                ),
+            ],
+        )
+
+        rental.status = RentalStatus.COMPLETED
+        await session.flush()
+        return journal
+
+    @classmethod
+    async def reverse_journal_entry(
+        cls,
+        session: AsyncSession,
+        *,
+        journal_entry_id: uuid.UUID,
+        reason_en: str,
+        reason_ar: str,
+        actor_user_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+    ) -> JournalEntryDTO:
+        """Create a GAAP-compliant offsetting reversal journal entry (never hard-deletes ledger rows)."""
+        stmt = (
+            select(JournalEntry)
+            .options(selectinload(JournalEntry.lines))
+            .where(JournalEntry.id == journal_entry_id)
+            .with_for_update()
+        )
+        original = await session.scalar(stmt)
+        if original is None:
+            raise InvalidSettlementStateError(f"Journal entry {journal_entry_id} not found.")
+        if original.status == JournalStatus.REVERSED:
+            raise InvalidSettlementStateError(
+                f"Journal entry {original.entry_number} is already reversed."
+            )
+
+        acc_ids = {line.gl_account_id for line in original.lines}
+        accounts = (await session.scalars(select(GlAccount).where(GlAccount.id.in_(acc_ids)))).all()
+        code_by_id = {acc.id: acc.account_code for acc in accounts}
+
+        mirror_lines = [
+            JournalLineInput(
+                account_code=code_by_id[line.gl_account_id],
+                debit_cents=line.credit_cents,
+                credit_cents=line.debit_cents,
+                tenant_id=line.tenant_id,
+                memo=f"Reversal of {original.entry_number}",
+            )
+            for line in original.lines
+        ]
+        currency = (
+            original.lines[0].original_currency if original.lines else CurrencyCode.USD
+        )
+
+        reversal_dto = await cls.post_journal_entry(
+            session,
+            idempotency_key=idempotency_key or f"reverse:{original.id}",
+            reference_type="JOURNAL_REVERSAL",
+            reference_id=original.id,
+            description_en=f"Reversal of {original.entry_number}: {reason_en}",
+            description_ar=f"قيد عكسي للقيد {original.entry_number}: {reason_ar}",
+            original_currency=currency,
+            created_by_user_id=actor_user_id,
+            lines=mirror_lines,
+        )
+
+        original.status = JournalStatus.REVERSED
+        await session.flush()
+        return reversal_dto

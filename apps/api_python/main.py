@@ -1,0 +1,674 @@
+"""Trucker OS (trucker-ye.online) â€” Phase 2 FastAPI Entrypoint.
+
+Wires:
+- PostgreSQL 16 + PostGIS + TimescaleDB async session pooling & startup bootstrap
+- Redis 7 Pub/Sub fan-out for 10-second live GPS telemetry across API replicas
+- Strict CORS whitelist for trucker-ye.online and all portal subdomains
+- Live GPS WebSocket Control Tower (/ws/telemetry/control-tower)
+- Multi-currency FX & US GAAP Double-Entry Accounting REST APIs (/api/v2/...)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+import redis.asyncio as aioredis
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from apps.api_python.accounting_service import (
+    AccountingError,
+    AccountingService,
+    CarrierSettlementDTO,
+    EscrowSplitBreakdown,
+    FuelAdvanceCapExceededError,
+    InvalidSettlementStateError,
+    JournalEntryDTO,
+    UnbalancedJournalError,
+    calculate_escrow_split,
+)
+from apps.api_python.ai_agents_service import router as ai_agents_router
+from apps.api_python.currency_and_accounting_v2 import (
+    CurrencyConversionResult,
+    FxRateDTO,
+    IncomeStatementReportDTO,
+    MultiCurrencyFxService,
+    TrialBalanceReportDTO,
+)
+from apps.api_python.models import (
+    AsyncSessionLocal,
+    CurrencyCode,
+    GpsTelemetryPing,
+    LocaleCode,
+    LogisticsHub,
+    Truck,
+    bootstrap_database,
+    engine,
+    get_async_session,
+)
+from apps.api_python.routers_marketplace import router as marketplace_router
+from apps.api_python.routers_search_engine import router as search_engine_router
+from apps.api_python.routers_telemetry import router as telemetry_router
+from apps.api_python.routers_wms import router as wms_router
+
+
+# ==============================================================================
+# Configuration & Constants
+# ==============================================================================
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+GPS_PUBSUB_CHANNEL = "trucker:gps:live:v1"
+DEFAULT_CORS_ORIGINS = [
+    "https://trucker-ye.online",
+    "https://driver.trucker-ye.online",
+    "https://shipper.trucker-ye.online",
+    "https://market.trucker-ye.online",
+    "https://api.trucker-ye.online",
+    "http://localhost:3000",
+]
+
+
+def parse_cors_origins() -> list[str]:
+    """Parse comma-separated CORS_ORIGINS env var while enforcing explicit origins."""
+    raw = os.getenv("CORS_ORIGINS", "")
+    parsed = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return parsed or DEFAULT_CORS_ORIGINS
+
+
+# ==============================================================================
+# Live GPS WebSocket Manager & Redis Pub/Sub Bridge
+# ==============================================================================
+
+
+class GpsTelemetryPayload(BaseModel):
+    """Validated 10-second GPS ping ingested from driver mobile app or OBD tracker."""
+
+    truck_id: uuid.UUID
+    shipment_id: uuid.UUID | None = None
+    latitude: Decimal = Field(..., ge=Decimal("-90"), le=Decimal("90"))
+    longitude: Decimal = Field(..., ge=Decimal("-180"), le=Decimal("180"))
+    speed_kmh: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    heading_deg: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"), le=Decimal("360"))
+    fuel_level_pct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
+    reefer_temp_celsius: Decimal | None = None
+    battery_pct: int | None = Field(default=None, ge=0, le=100)
+    is_offline_synced: bool = False
+    recorded_at: datetime | None = None
+
+
+class GpsConnectionManager:
+    """Manages Control Tower WebSocket rooms keyed by truck_id, shipment_id, or 'all'."""
+
+    def __init__(self) -> None:
+        self._rooms: dict[str, set[WebSocket]] = {}
+        self._lock = asyncio.Lock()
+
+    async def connect(self, websocket: WebSocket, room_key: str) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._rooms.setdefault(room_key, set()).add(websocket)
+
+    async def disconnect(self, websocket: WebSocket, room_key: str) -> None:
+        async with self._lock:
+            members = self._rooms.get(room_key)
+            if members:
+                members.discard(websocket)
+                if not members:
+                    self._rooms.pop(room_key, None)
+
+    async def broadcast_gps_event(self, payload: dict[str, Any]) -> None:
+        """Fan out GPS ping JSON to subscribers watching 'all', truck_id, or shipment_id."""
+        target_keys = {"all", f"truck:{payload['truck_id']}"}
+        if payload.get("shipment_id"):
+            target_keys.add(f"shipment:{payload['shipment_id']}")
+
+        encoded = json.dumps(payload, default=str)
+        async with self._lock:
+            sockets: list[tuple[str, WebSocket]] = [
+                (key, ws)
+                for key in target_keys
+                for ws in self._rooms.get(key, set())
+            ]
+
+        stale: list[tuple[str, WebSocket]] = []
+        for key, ws in sockets:
+            try:
+                await ws.send_text(encoded)
+            except Exception:
+                stale.append((key, ws))
+
+        if stale:
+            async with self._lock:
+                for key, ws in stale:
+                    members = self._rooms.get(key)
+                    if members:
+                        members.discard(ws)
+
+
+gps_manager = GpsConnectionManager()
+
+
+async def persist_and_publish_gps_ping(
+    session: AsyncSession,
+    redis_client: aioredis.Redis,
+    ping: GpsTelemetryPayload,
+) -> dict[str, Any]:
+    """Persist GPS ping into TimescaleDB hypertable, update PostGIS truck snapshot, and publish to Redis."""
+    recorded_at = ping.recorded_at or datetime.now(timezone.utc)
+    wkt_point = f"SRID=4326;POINT({ping.longitude} {ping.latitude})"
+
+    session.add(
+        GpsTelemetryPing(
+            truck_id=ping.truck_id,
+            recorded_at=recorded_at,
+            shipment_id=ping.shipment_id,
+            latitude=ping.latitude,
+            longitude=ping.longitude,
+            location=wkt_point,
+            speed_kmh=ping.speed_kmh,
+            heading_deg=ping.heading_deg,
+            fuel_level_pct=ping.fuel_level_pct,
+            reefer_temp_celsius=ping.reefer_temp_celsius,
+            battery_pct=ping.battery_pct,
+            is_offline_synced=ping.is_offline_synced,
+        )
+    )
+
+    truck = await session.scalar(select(Truck).where(Truck.id == ping.truck_id))
+    if truck is not None:
+        truck.current_latitude = ping.latitude
+        truck.current_longitude = ping.longitude
+        truck.current_location = wkt_point
+        truck.current_speed_kmh = ping.speed_kmh
+        truck.current_heading_deg = ping.heading_deg
+        truck.last_gps_ping_at = recorded_at
+
+    await session.commit()
+
+    event = {
+        "event": "GPS_PING",
+        "truck_id": str(ping.truck_id),
+        "shipment_id": str(ping.shipment_id) if ping.shipment_id else None,
+        "latitude": float(ping.latitude),
+        "longitude": float(ping.longitude),
+        "speed_kmh": float(ping.speed_kmh),
+        "heading_deg": float(ping.heading_deg),
+        "fuel_level_pct": float(ping.fuel_level_pct) if ping.fuel_level_pct is not None else None,
+        "reefer_temp_celsius": (
+            float(ping.reefer_temp_celsius) if ping.reefer_temp_celsius is not None else None
+        ),
+        "recorded_at": recorded_at.isoformat(),
+    }
+
+    with contextlib.suppress(Exception):
+        await redis_client.publish(GPS_PUBSUB_CHANNEL, json.dumps(event))
+        await redis_client.geoadd(
+            "trucker:geo:trucks",
+            (float(ping.longitude), float(ping.latitude), str(ping.truck_id)),
+        )
+
+    return event
+
+
+async def _redis_gps_listener(redis_client: aioredis.Redis) -> None:
+    """Background task bridging Redis Pub/Sub GPS pings to local WebSocket connections."""
+    pubsub = redis_client.pubsub()
+    await pubsub.subscribe(GPS_PUBSUB_CHANNEL)
+    try:
+        async for message in pubsub.listen():
+            if message.get("type") != "message":
+                continue
+            raw_data = message.get("data")
+            if isinstance(raw_data, bytes):
+                raw_data = raw_data.decode("utf-8")
+            if isinstance(raw_data, str):
+                with contextlib.suppress(json.JSONDecodeError):
+                    payload = json.loads(raw_data)
+                    if isinstance(payload, dict) and "truck_id" in payload:
+                        await gps_manager.broadcast_gps_event(payload)
+    finally:
+        await pubsub.unsubscribe(GPS_PUBSUB_CHANNEL)
+        await pubsub.aclose()
+
+
+# ==============================================================================
+# FastAPI Lifespan & Application Initialization
+# ==============================================================================
+
+
+@contextlib.asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Bootstrap PostgreSQL/PostGIS/TimescaleDB and connect Redis Pub/Sub listener."""
+    listener_task = None
+    redis_client = None
+    try:
+        await bootstrap_database()
+    except Exception as exc:
+        print(f"[LOCAL MODE] Skipping Postgres/PostGIS bootstrap: {exc}")
+    try:
+        redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+        await redis_client.ping()
+        application.state.redis = redis_client
+        listener_task = asyncio.create_task(_redis_gps_listener(redis_client))
+    except Exception as exc:
+        print(f"[LOCAL MODE] Redis offline, running in-memory WebSocket mode: {exc}")
+        application.state.redis = None
+    try:
+        yield
+    finally:
+        if listener_task:
+            listener_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await listener_task
+        if redis_client:
+            await redis_client.aclose()
+        await engine.dispose()
+
+
+app = FastAPI(
+    title="Trucker OS API â€” trucker-ye.online",
+    version="3.0.0",
+    description=(
+        "Bilingual (Arabic RTL / English LTR), Multi-Currency (USD, SAR, YER Aden & Sana'a) "
+        "Freight Marketplace, Omni-Search, TMS, WMS 3D Load Builder, Live GPS Control Tower, "
+        "Autonomous AI Agents, and US GAAP Accounting Engine."
+    ),
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=parse_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key", "X-Locale", "X-Currency"],
+)
+
+# Mount Phase 3 Domain Routers (Pillar 1/2/3 Marketplace, Geo Search, Telemetry, WMS, AI Agents)
+app.include_router(marketplace_router)
+app.include_router(search_engine_router)
+app.include_router(telemetry_router)
+app.include_router(wms_router)
+app.include_router(ai_agents_router)
+
+
+def get_redis() -> aioredis.Redis:
+    """FastAPI dependency returning the shared async Redis client."""
+    return app.state.redis
+
+
+# ==============================================================================
+# Request Bodies for Phase 2 Endpoints
+# ==============================================================================
+
+
+class PublishFxRateRequest(BaseModel):
+    currency_code: CurrencyCode
+    rate_per_usd: Decimal = Field(..., gt=Decimal("0"))
+    source: str = Field(default="TREASURY_DESK", max_length=80)
+
+
+class ConvertCurrencyRequest(BaseModel):
+    usd_cents: int
+    target_currency: CurrencyCode
+
+
+class PreviewEscrowSplitRequest(BaseModel):
+    gross_amount_cents: int = Field(..., gt=0)
+    platform_commission_bps: int = Field(default=500, ge=0, le=5000)
+    fuel_advance_cents: int = Field(default=0, ge=0)
+    quickpay_elected: bool = False
+    quickpay_fee_bps: int = Field(default=250, ge=0, le=1000)
+
+
+class FundEscrowRequest(BaseModel):
+    funding_currency: CurrencyCode = CurrencyCode.USD
+    actor_user_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class DisburseFuelAdvanceRequest(BaseModel):
+    advance_cents: int = Field(..., gt=0)
+    payout_currency: CurrencyCode = CurrencyCode.USD
+    actor_user_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class SettleEscrowRequest(BaseModel):
+    quickpay_elected: bool = False
+    payout_currency: CurrencyCode = CurrencyCode.USD
+    actor_user_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class ReverseJournalRequest(BaseModel):
+    reason_en: str = Field(..., min_length=3, max_length=200)
+    reason_ar: str = Field(..., min_length=3, max_length=200)
+    actor_user_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+# ==============================================================================
+# Health, Regional Hubs & Multi-Currency FX Routes
+# ==============================================================================
+
+
+@app.get("/health", tags=["System"])
+async def health_check() -> dict[str, str]:
+    """Liveness probe for Kubernetes / Docker Compose."""
+    return {
+        "status": "ok",
+        "service": "trucker-os-api",
+        "domain": os.getenv("PRIMARY_DOMAIN", "trucker-ye.online"),
+    }
+
+
+@app.get("/health/ready", tags=["System"])
+async def readiness_check(
+    session: AsyncSession = Depends(get_async_session),
+    redis_client: aioredis.Redis = Depends(get_redis),
+) -> dict[str, Any]:
+    """Readiness probe verifying PostgreSQL/PostGIS and Redis connectivity."""
+    pg_version = await session.scalar(text("SELECT postgis_lib_version()"))
+    redis_pong = await redis_client.ping()
+    return {
+        "status": "ready",
+        "postgres_postgis": str(pg_version),
+        "redis_connected": bool(redis_pong),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/v2/hubs", tags=["Regional Logistics"])
+async def list_logistics_hubs(
+    country_iso2: str | None = Query(default=None, min_length=2, max_length=2),
+    session: AsyncSession = Depends(get_async_session),
+) -> list[dict[str, Any]]:
+    """Return built-in Yemen & GCC logistics hubs with WGS84 coordinates."""
+    stmt = select(LogisticsHub).order_by(LogisticsHub.country_iso2, LogisticsHub.hub_code)
+    if country_iso2:
+        stmt = stmt.where(LogisticsHub.country_iso2 == country_iso2.upper())
+    hubs = (await session.scalars(stmt)).all()
+    return [
+        {
+            "id": str(h.id),
+            "hub_code": h.hub_code,
+            "name_en": h.name_en,
+            "name_ar": h.name_ar,
+            "country_iso2": h.country_iso2,
+            "region_zone": h.region_zone,
+            "is_seaport": h.is_seaport,
+            "is_border_crossing": h.is_border_crossing,
+            "latitude": float(h.latitude),
+            "longitude": float(h.longitude),
+        }
+        for h in hubs
+    ]
+
+
+@app.get("/api/v2/fx/rates", response_model=dict[CurrencyCode, FxRateDTO], tags=["FX & Multi-Currency"])
+async def get_active_fx_rates(
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[CurrencyCode, FxRateDTO]:
+    """List current FX rates for USD, SAR, YER_ADEN, and YER_SANAA."""
+    return await MultiCurrencyFxService.get_all_active_rates(session)
+
+
+@app.post("/api/v2/fx/rates", response_model=FxRateDTO, status_code=status.HTTP_201_CREATED, tags=["FX & Multi-Currency"])
+async def publish_fx_rate(
+    body: PublishFxRateRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> FxRateDTO:
+    """Publish a new timestamped FX snapshot for SAR, YER Aden, or YER Sana'a."""
+    dto = await MultiCurrencyFxService.publish_fx_rate(
+        session=session,
+        currency=body.currency_code,
+        rate_per_usd=body.rate_per_usd,
+        source=body.source,
+    )
+    await session.commit()
+    return dto
+
+
+@app.post("/api/v2/fx/convert", response_model=CurrencyConversionResult, tags=["FX & Multi-Currency"])
+async def convert_currency(
+    body: ConvertCurrencyRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> CurrencyConversionResult:
+    """Convert integer USD cents into formatted USD, SAR, YER Aden, or YER Sana'a."""
+    return await MultiCurrencyFxService.convert_from_usd_cents(
+        session=session,
+        usd_cents=body.usd_cents,
+        target_currency=body.target_currency,
+    )
+
+
+# ==============================================================================
+# US GAAP Double-Entry Accounting & Escrow Settlement Routes
+# ==============================================================================
+
+
+@app.post("/api/v2/accounting/escrow/preview-split", response_model=EscrowSplitBreakdown, tags=["US GAAP Accounting"])
+async def preview_escrow_split(body: PreviewEscrowSplitRequest) -> EscrowSplitBreakdown:
+    """Preview exact integer USD-cent Escrow, 40% Fuel Advance cap, and 2.5% QuickPay split."""
+    try:
+        return calculate_escrow_split(
+            gross_amount_cents=body.gross_amount_cents,
+            platform_commission_bps=body.platform_commission_bps,
+            fuel_advance_cents=body.fuel_advance_cents,
+            quickpay_elected=body.quickpay_elected,
+            quickpay_fee_bps=body.quickpay_fee_bps,
+        )
+    except AccountingError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/accounting/escrow/{escrow_id}/fund", response_model=JournalEntryDTO, tags=["US GAAP Accounting"])
+async def fund_escrow(
+    escrow_id: uuid.UUID,
+    body: FundEscrowRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> JournalEntryDTO:
+    """Fund shipper escrow contract and post balanced double-entry journal."""
+    try:
+        journal = await AccountingService.fund_escrow_deposit(
+            session,
+            escrow_id=escrow_id,
+            funding_currency=body.funding_currency,
+            actor_user_id=body.actor_user_id,
+            idempotency_key=body.idempotency_key,
+        )
+        await session.commit()
+        return journal
+    except (InvalidSettlementStateError, UnbalancedJournalError, AccountingError) as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/accounting/escrow/{escrow_id}/fuel-advance", response_model=JournalEntryDTO, tags=["US GAAP Accounting"])
+async def disburse_fuel_advance(
+    escrow_id: uuid.UUID,
+    body: DisburseFuelAdvanceRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> JournalEntryDTO:
+    """Disburse carrier fuel advance strictly enforced at <= 40% of gross freight."""
+    try:
+        journal = await AccountingService.disburse_fuel_advance(
+            session,
+            escrow_id=escrow_id,
+            advance_cents=body.advance_cents,
+            payout_currency=body.payout_currency,
+            actor_user_id=body.actor_user_id,
+            idempotency_key=body.idempotency_key,
+        )
+        await session.commit()
+        return journal
+    except FuelAdvanceCapExceededError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except AccountingError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/accounting/escrow/{escrow_id}/settle", response_model=CarrierSettlementDTO, tags=["US GAAP Accounting"])
+async def settle_escrow(
+    escrow_id: uuid.UUID,
+    body: SettleEscrowRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> CarrierSettlementDTO:
+    """Release escrow and settle carrier payout with commission, fuel recovery, and optional 2.5% QuickPay."""
+    try:
+        settlement = await AccountingService.settle_escrow_and_release_carrier_payout(
+            session,
+            escrow_id=escrow_id,
+            quickpay_elected=body.quickpay_elected,
+            payout_currency=body.payout_currency,
+            actor_user_id=body.actor_user_id,
+            idempotency_key=body.idempotency_key,
+        )
+        await session.commit()
+        return settlement
+    except AccountingError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/accounting/journals/{journal_entry_id}/reverse", response_model=JournalEntryDTO, tags=["US GAAP Accounting"])
+async def reverse_journal(
+    journal_entry_id: uuid.UUID,
+    body: ReverseJournalRequest,
+    session: AsyncSession = Depends(get_async_session),
+) -> JournalEntryDTO:
+    """Post an immutable GAAP-compliant reversal entry offsetting a posted journal."""
+    try:
+        reversal = await AccountingService.reverse_journal_entry(
+            session,
+            journal_entry_id=journal_entry_id,
+            reason_en=body.reason_en,
+            reason_ar=body.reason_ar,
+            actor_user_id=body.actor_user_id,
+            idempotency_key=body.idempotency_key,
+        )
+        await session.commit()
+        return reversal
+    except AccountingError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@app.get("/api/v2/accounting/trial-balance", response_model=TrialBalanceReportDTO, tags=["US GAAP Accounting"])
+async def get_trial_balance(
+    currency: CurrencyCode = Query(default=CurrencyCode.USD),
+    locale: LocaleCode = Query(default=LocaleCode.EN),
+    tenant_id: uuid.UUID | None = Query(default=None),
+    session: AsyncSession = Depends(get_async_session),
+) -> TrialBalanceReportDTO:
+    """Return bilingual US GAAP Trial Balance converted to USD, SAR, YER Aden, or YER Sana'a."""
+    return await MultiCurrencyFxService.build_trial_balance(
+        session=session,
+        display_currency=currency,
+        locale=locale,
+        tenant_id=tenant_id,
+    )
+
+
+@app.get("/api/v2/accounting/income-statement", response_model=IncomeStatementReportDTO, tags=["US GAAP Accounting"])
+async def get_income_statement(
+    currency: CurrencyCode = Query(default=CurrencyCode.USD),
+    locale: LocaleCode = Query(default=LocaleCode.EN),
+    session: AsyncSession = Depends(get_async_session),
+) -> IncomeStatementReportDTO:
+    """Return bilingual US GAAP Income Statement (P&L) in integer USD cents and regional currency."""
+    return await MultiCurrencyFxService.build_income_statement(
+        session=session,
+        display_currency=currency,
+        locale=locale,
+    )
+
+
+# ==============================================================================
+# Live 10-Second GPS Telemetry (HTTP + WebSocket Control Tower)
+# ==============================================================================
+
+
+@app.post("/api/v2/telemetry/ping", status_code=status.HTTP_202_ACCEPTED, tags=["GPS Control Tower"])
+async def ingest_gps_ping_http(
+    ping: GpsTelemetryPayload,
+    session: AsyncSession = Depends(get_async_session),
+    redis_client: aioredis.Redis = Depends(get_redis),
+) -> dict[str, Any]:
+    """HTTP ingestion endpoint for 10-second driver GPS telemetry pings."""
+    return await persist_and_publish_gps_ping(session, redis_client, ping)
+
+
+@app.websocket("/ws/telemetry/control-tower")
+async def gps_control_tower_websocket(
+    websocket: WebSocket,
+    truck_id: uuid.UUID | None = Query(default=None),
+    shipment_id: uuid.UUID | None = Query(default=None),
+) -> None:
+    """Live GPS WebSocket room supporting Control Tower viewers and driver ping streaming."""
+    if shipment_id is not None:
+        room_key = f"shipment:{shipment_id}"
+    elif truck_id is not None:
+        room_key = f"truck:{truck_id}"
+    else:
+        room_key = "all"
+
+    await gps_manager.connect(websocket, room_key)
+    redis_client: aioredis.Redis = websocket.app.state.redis
+
+    try:
+        await websocket.send_json(
+            {
+                "event": "CONNECTED",
+                "room": room_key,
+                "ping_interval_seconds": int(os.getenv("TELEMETRY_PING_INTERVAL_SECONDS", "10")),
+            }
+        )
+        while True:
+            raw_message = await websocket.receive_json()
+            if raw_message.get("type") == "HEARTBEAT":
+                await websocket.send_json({"event": "HEARTBEAT_ACK"})
+                continue
+
+            ping = GpsTelemetryPayload.model_validate(raw_message)
+            async with AsyncSessionLocal() as session:
+                published = await persist_and_publish_gps_ping(session, redis_client, ping)
+            await websocket.send_json({"event": "PING_ACK", "recorded_at": published["recorded_at"]})
+    except WebSocketDisconnect:
+        await gps_manager.disconnect(websocket, room_key)
+    except Exception:
+        await gps_manager.disconnect(websocket, room_key)
+        with contextlib.suppress(Exception):
+            await websocket.close(code=status.WS_1011_INTERNAL_ERROR)
+
+
+from apps.api_python.fleet_registration_router import router as fleet_reg_router
+app.include_router(fleet_reg_router)
+
+from apps.api_python.shipments_router import router as shipments_live_router
+app.include_router(shipments_live_router)
+
+from apps.api_python.auth_profile_router import router as auth_profile_router
+app.include_router(auth_profile_router)

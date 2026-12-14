@@ -1,0 +1,26 @@
+{
+  "name": "trucker-os",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Trucker (trucker-ye.online) — Bilingual RTL/LTR, Multi-Currency Freight Marketplace, TMS, WMS & US GAAP OS Monorepo",
+  "workspaces": [
+    "apps/web-marketplace"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=apps/web-marketplace",
+    "dev:web": "npm --workspace=apps/web-marketplace run dev",
+    "dev:mobile": "npm --workspace=apps/mobile-driver-wms run start",
+    "build": "npm run build --workspace=apps/web-marketplace",
+    "start": "npm run start --workspace=apps/web-marketplace",
+    "lint": "npm run lint --workspace=apps/web-marketplace",
+    "typecheck": "npm run typecheck --workspace=apps/web-marketplace",
+    "api:up": "docker compose up -d",
+    "api:test": "docker compose exec api_python pytest -v"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

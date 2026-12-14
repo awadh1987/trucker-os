@@ -1,0 +1,50 @@
+{
+  "expo": {
+    "name": "Trucker Driver & WMS",
+    "slug": "trucker-driver-wms",
+    "version": "4.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "trucker",
+    "splash": {
+      "backgroundColor": "#0F172A"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "online.truckerye.mobile",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Trucker broadcasts live truck GPS pings and geofence arrivals while you are on duty.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Trucker records offline GPS telemetry pings every 10 seconds during active shipments.",
+        "NSCameraUsageDescription": "Trucker uses the camera to scan warehouse ASN barcodes and capture trailer seal and BOL photos."
+      }
+    },
+    "android": {
+      "package": "online.truckerye.mobile",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "CAMERA"
+      ]
+    },
+    "plugins": [
+      "expo-sqlite",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Trucker to log GPS telemetry pings every 10 seconds during active runs."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Trucker to scan ASN barcodes and capture BOL/seal ePOD photos."
+        }
+      ],
+      "expo-asset"
+    ],
+    "extra": {
+      "apiBaseUrl": "https://api.trucker-ye.online"
+    }
+  }
+}
