@@ -4,7 +4,8 @@
   "private": true,
   "description": "Trucker (trucker-ye.online) — Bilingual RTL/LTR, Multi-Currency Freight Marketplace, TMS, WMS & US GAAP OS Monorepo",
   "workspaces": [
-    "apps/web-marketplace"
+    "apps/web-marketplace",
+    "packages/shared-contracts"
   ],
   "scripts": {
     "dev": "npm run dev --workspace=apps/web-marketplace",
@@ -22,5 +23,9 @@
   },
   "engines": {
     "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "xlsx": "^0.18.5"
   }
 }

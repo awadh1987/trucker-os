@@ -1,4 +1,36 @@
-import crypto from 'crypto';
+import {
+  DEFAULT_FX_RATES,
+  MASTER_GEO_HUBS,
+  buildEscrowFundingJournal,
+  buildEscrowSettlementJournal,
+  buildFuelAdvanceJournal,
+  buildManagedBrokerageJournal,
+  buildSubscriptionBillingJournal,
+  calculateEscrowSplit,
+  normalizeSlug,
+  type ActivePortalRole,
+  type CurrencyCode,
+  type DirectTruckRentalRecord,
+  type EnterprisePartnerLead,
+  type FxRateMap,
+  type LinkedOrganization,
+  type LogisticsHub,
+  type MarketplaceNegotiation,
+  type NotificationPreferences,
+  type OperationAuditEvent,
+  type PostedJournalEntry,
+  type ShipmentBidRecord,
+  type ShipmentDocumentRecord,
+  type ShipmentSummary,
+  type TelemetryPingRecord,
+  type TenantPublicProfile,
+  type TenantType,
+  type TruckComplianceItem,
+  type TruckUnitSummary,
+  type TwoFactorMethod,
+  type UserSession,
+} from '@trucker-os/shared-contracts';
+import { hashPasswordScrypt } from './authSecurity';
 
 export interface StoredUser {
   id: string;
@@ -7,66 +39,162 @@ export interface StoredUser {
   full_name_ar: string;
   full_name_en: string;
   role: string;
+  active_role: ActivePortalRole;
+  available_roles: ActivePortalRole[];
   avatar_url: string;
-  currency: string;
-  locale: string;
+  bio_en: string;
+  bio_ar: string;
+  company_role_title: string;
+  tenant_id: string;
+  tenant_slug: string;
+  tenant_name_en: string;
+  tenant_name_ar: string;
+  tenant_type: TenantType;
+  linked_organizations: LinkedOrganization[];
+  currency: CurrencyCode;
+  payout_currency: CurrencyCode;
+  locale: 'ar' | 'en';
+  whatsapp_verified: boolean;
+  two_factor_enabled: boolean;
+  two_factor_method: TwoFactorMethod;
+  notification_preferences: NotificationPreferences;
+  kyc_verified: boolean;
+  onboarding_completed: boolean;
   password_hash: string;
 }
 
-export interface StoredTruck {
-  id: string;
-  plate: string;
-  model: string;
-  type: string;
-  driver: string;
-  license: string;
-  rate: number;
-  status: string;
-  latitude: number;
-  longitude: number;
-}
+export const REGIONAL_HUBS: readonly LogisticsHub[] = MASTER_GEO_HUBS;
 
-export interface StoredShipment {
-  id: string;
-  ref: string;
-  titleEn: string;
-  titleAr: string;
-  route: string;
-  bids: number;
-  status: string;
-  rate: number;
-}
-
-export interface HubPoint {
-  hub_code: string;
-  name_en: string;
-  name_ar: string;
-  country_iso2: string;
-  facility_type: string;
-  latitude: number;
-  longitude: number;
-}
-
-export const REGIONAL_HUBS: HubPoint[] = [
-  { hub_code: 'YE-SAH', name_en: "Sana'a", name_ar: 'صنعاء', country_iso2: 'YE', facility_type: 'INLAND_HUB', latitude: 15.3694, longitude: 44.191 },
-  { hub_code: 'YE-ADE', name_en: 'Aden', name_ar: 'عدن', country_iso2: 'YE', facility_type: 'SEAPORT', latitude: 12.7855, longitude: 45.0187 },
-  { hub_code: 'YE-HOD', name_en: 'Al Hudaydah', name_ar: 'الحديدة', country_iso2: 'YE', facility_type: 'SEAPORT', latitude: 14.798, longitude: 42.9545 },
-  { hub_code: 'YE-TAI', name_en: 'Taiz', name_ar: 'تعز', country_iso2: 'YE', facility_type: 'INLAND_HUB', latitude: 13.5779, longitude: 44.0178 },
-  { hub_code: 'YE-RIY', name_en: 'Al Mukalla', name_ar: 'المكلا', country_iso2: 'YE', facility_type: 'SEAPORT', latitude: 14.5425, longitude: 49.1242 },
-  { hub_code: 'YE-IBB', name_en: 'Ibb', name_ar: 'إب', country_iso2: 'YE', facility_type: 'INLAND_HUB', latitude: 13.9667, longitude: 44.1833 },
-  { hub_code: 'YE-MAR', name_en: 'Marib', name_ar: 'مأرب', country_iso2: 'YE', facility_type: 'ENERGY_HUB', latitude: 15.4542, longitude: 45.3269 },
-  { hub_code: 'YE-DHM', name_en: 'Dhamar', name_ar: 'ذمار', country_iso2: 'YE', facility_type: 'INLAND_HUB', latitude: 14.5427, longitude: 44.4051 },
-  { hub_code: 'YE-WAD', name_en: 'Al Wadeeah Border', name_ar: 'منفذ الوديعة', country_iso2: 'YE', facility_type: 'BORDER_CROSSING', latitude: 16.9522, longitude: 47.0689 },
-  { hub_code: 'YE-SHN', name_en: 'Shahn Border', name_ar: 'منفذ شحن', country_iso2: 'YE', facility_type: 'BORDER_CROSSING', latitude: 17.7751, longitude: 52.4956 },
-  { hub_code: 'SA-RUH', name_en: 'Riyadh', name_ar: 'الرياض', country_iso2: 'SA', facility_type: 'DRY_PORT', latitude: 24.6408, longitude: 46.7728 },
-  { hub_code: 'SA-JED', name_en: 'Jeddah', name_ar: 'جدة', country_iso2: 'SA', facility_type: 'SEAPORT', latitude: 21.4858, longitude: 39.1925 },
-  { hub_code: 'OM-SLL', name_en: 'Salalah', name_ar: 'صلالة', country_iso2: 'OM', facility_type: 'SEAPORT', latitude: 16.9562, longitude: 54.0067 },
-  { hub_code: 'AE-DXB', name_en: 'Dubai', name_ar: 'دبي', country_iso2: 'AE', facility_type: 'SEAPORT', latitude: 25.0085, longitude: 55.0609 },
+export const SEEDED_TENANTS: TenantPublicProfile[] = [
+  {
+    id: 'ten-alsaeed-01',
+    slug: 'al-saeed-overland',
+    tenant_type: 'HYBRID',
+    name_en: 'Al-Saeed Overland Freight',
+    name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+    city_en: "Sana'a & Aden",
+    city_ar: 'صنعاء وعدن',
+    country_iso2: 'YE',
+    kyc_verified: true,
+    rating: 4.9,
+    completed_trips: 842,
+    active_trucks_count: 18,
+    active_loads_count: 5,
+    corridors_en: ["Al Hudaydah ↔ Sana'a", "Aden ↔ Sana'a", 'Al Wadeeah ↔ Riyadh'],
+    corridors_ar: ['الحديدة ↔ صنعاء', 'عدن ↔ صنعاء', 'الوديعة ↔ الرياض'],
+    description_en:
+      'Dual-licensed Yemen & GCC carrier and freight broker operating 12m flatbeds, reefers, and cross-border customs-cleared convoys with milestone escrow.',
+    description_ar:
+      'شركة نقل ووساطة شحن مرخصة وموثقة تدير أسطول سطحات 12 متر وبرادات مبردة وقوافل عابرة للحدود بنظام الضمان المالي.',
+    contact_phone: '+967771223344',
+    contact_email: 'dispatch@alsaeed-freight.ye',
+    dual_role_enabled: true,
+    branding: {
+      primary_color: '#d97706',
+      accent_color: '#10b981',
+      logo_initials: 'AS',
+      tagline_en: 'Yemen & GCC Hybrid Fleet + 3PL Brokerage Portal',
+      tagline_ar: 'بوابة السعيد الموحدة لإدارة الأسطول والوساطة اللوجستية',
+      commercial_reg_id: 'CR-YE-SAN-44109',
+    },
+  },
+  {
+    id: 'ten-grain-02',
+    slug: 'yemen-grain-traders',
+    tenant_type: 'SHIPPER',
+    name_en: 'Yemen Grain & Food Traders',
+    name_ar: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+    city_en: 'Al Hudaydah',
+    city_ar: 'الحديدة',
+    country_iso2: 'YE',
+    kyc_verified: true,
+    rating: 4.8,
+    completed_trips: 516,
+    active_trucks_count: 0,
+    active_loads_count: 11,
+    corridors_en: ["Al Hudaydah → Sana'a", 'Aden → Taiz', 'Jeddah → Aden'],
+    corridors_ar: ['الحديدة ← صنعاء', 'عدن ← تعز', 'جدة ← عدن'],
+    description_en:
+      'High-volume staple foods importer contracting verified heavy flatbeds and dry box trailers with pre-funded USD escrow and 40% fuel advances.',
+    description_ar:
+      'مستورد رئيسي للمواد الغذائية الأساسية يتعاقد مع الناقلين الموثقين بضمان مالي ممول مسبقاً بالدولار وسلف وقود حتى 40%.',
+    contact_phone: '+967777889900',
+    contact_email: 'logistics@yemengrain.ye',
+    dual_role_enabled: false,
+    branding: {
+      primary_color: '#0284c7',
+      accent_color: '#f59e0b',
+      logo_initials: 'YG',
+      tagline_en: 'Verified Red Sea Bulk Commodity Shipper Desk',
+      tagline_ar: 'مكتب شحن الحبوب والمواد الغذائية — البحر الأحمر',
+      commercial_reg_id: 'CR-YE-HOD-88210',
+    },
+  },
+  {
+    id: 'ten-hadramout-03',
+    slug: 'hadramout-exports',
+    tenant_type: 'HYBRID',
+    name_en: 'Hadramout Cold-Chain & Exports',
+    name_ar: 'حضرموت للتصدير وسلاسل التبريد',
+    city_en: 'Al Mukalla & Aden',
+    city_ar: 'المكلا وعدن',
+    country_iso2: 'YE',
+    kyc_verified: true,
+    rating: 4.9,
+    completed_trips: 394,
+    active_trucks_count: 9,
+    active_loads_count: 4,
+    corridors_en: ['Jeddah → Aden Free Zone', 'Al Mukalla ↔ Salalah', 'Aden ↔ Al Wadeeah'],
+    corridors_ar: ['جدة ← المنطقة الحرة عدن', 'المكلا ↔ صلالة', 'عدن ↔ منفذ الوديعة'],
+    description_en:
+      'Temperature-controlled (+2°C to -18°C) pharmaceutical, dairy, and fisheries transport operator with continuous 10-second reefer telemetry.',
+    description_ar:
+      'مشغّل متخصص في النقل المبرد (+2 إلى -18 درجة مئوية) للأدوية والألبان والأسماك مع تتبع حراري حي كل 10 ثوانٍ.',
+    contact_phone: '+967733445566',
+    contact_email: 'coldchain@hadramout-exports.ye',
+    dual_role_enabled: true,
+    branding: {
+      primary_color: '#0d9488',
+      accent_color: '#38bdf8',
+      logo_initials: 'HC',
+      tagline_en: 'Pharma & Perishable Cold-Chain Control Portal',
+      tagline_ar: 'بوابة سلاسل التبريد والأدوية — حضرموت والخليج',
+      commercial_reg_id: 'CR-YE-RIY-31042',
+    },
+  },
+  {
+    id: 'ten-gulf-04',
+    slug: 'gulf-corridor-logistics',
+    tenant_type: 'CARRIER',
+    name_en: 'Gulf Corridor Heavy Logistics',
+    name_ar: 'لوجستيات الممر الخليجي للنقل الثقيل',
+    city_en: 'Riyadh & Al Wadeeah',
+    city_ar: 'الرياض ومنفذ الوديعة',
+    country_iso2: 'SA',
+    kyc_verified: true,
+    rating: 4.7,
+    completed_trips: 628,
+    active_trucks_count: 24,
+    active_loads_count: 2,
+    corridors_en: ['Riyadh ↔ Al Wadeeah', 'Jeddah ↔ Aden', 'Dubai ↔ Salalah'],
+    corridors_ar: ['الرياض ↔ الوديعة', 'جدة ↔ عدن', 'دبي ↔ صلالة'],
+    description_en:
+      'GCC cross-border curtainside and heavy lowbed fleet specializing in solar equipment, industrial machinery, and bonded customs transit.',
+    description_ar:
+      'أسطول شاحنات ستارة ولوبد ثقيل عابر لحدود الخليج متخصص في معدات الطاقة الشمسية والآليات الصناعية والعبور الجمركي.',
+    contact_phone: '+966501122334',
+    contact_email: 'ops@gulfcorridor.sa',
+    dual_role_enabled: false,
+    branding: {
+      primary_color: '#2563eb',
+      accent_color: '#f59e0b',
+      logo_initials: 'GC',
+      tagline_en: 'Cross-Border GCC Heavy Fleet Operations',
+      tagline_ar: 'عمليات الأسطول الثقيل العابر لحدود الخليج',
+      commercial_reg_id: 'CR-SA-RUH-1010492',
+    },
+  },
 ];
-
-export function hashPassword(pw: string): string {
-  return crypto.createHash('sha256').update(`trucker-ye-salt:${pw}`).digest('hex');
-}
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371.0088;
@@ -79,99 +207,1079 @@ export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: numb
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-interface MockStore {
-  users: StoredUser[];
-  resetOtps: Map<string, string>;
-  trucks: StoredTruck[];
-  shipments: StoredShipment[];
+export function buildDefaultComplianceItems(params: {
+  gccApproved: boolean;
+  hasReefer: boolean;
+}): TruckComplianceItem[] {
+  return [
+    {
+      key: 'GCC_BORDER_VISA',
+      labelEn: 'GCC / Al Wadeeah Border Clearance',
+      labelAr: 'تصريح عبور حدودي (الوديعة / الخليج)',
+      verified: params.gccApproved,
+      expiresAt: '2027-06-30',
+    },
+    {
+      key: 'COMMERCIAL_INSPECTION',
+      labelEn: 'Heavy Vehicle Technical Inspection',
+      labelAr: 'الفحص الفني الدوري للشاحنة والمقطورة',
+      verified: true,
+      expiresAt: '2027-03-15',
+    },
+    {
+      key: 'CARGO_INSURANCE',
+      labelEn: 'Transit Cargo Liability Policy',
+      labelAr: 'تأمين البضائع أثناء النقل البري',
+      verified: true,
+      expiresAt: '2027-01-31',
+    },
+    {
+      key: 'GPS_ELD_ACTIVE',
+      labelEn: 'Live GPS / ELD Telemetry Unit',
+      labelAr: 'جهاز تتبع GPS وتسجيل ساعات القيادة',
+      verified: true,
+    },
+    ...(params.hasReefer
+      ? [
+          {
+            key: 'REEFER_CALIBRATION' as const,
+            labelEn: 'Reefer Thermal Sensor Calibration',
+            labelAr: 'معايرة حساسات التبريد للبراد',
+            verified: true,
+            expiresAt: '2026-12-31',
+          },
+        ]
+      : []),
+  ];
 }
 
-const globalForStore = globalThis as unknown as { __truckerMockStore?: MockStore };
+interface MockStore {
+  users: StoredUser[];
+  tenants: TenantPublicProfile[];
+  trucks: TruckUnitSummary[];
+  shipments: ShipmentSummary[];
+  bids: ShipmentBidRecord[];
+  rentals: DirectTruckRentalRecord[];
+  documents: ShipmentDocumentRecord[];
+  auditEvents: OperationAuditEvent[];
+  telemetryPings: TelemetryPingRecord[];
+  journalEntries: PostedJournalEntry[];
+  negotiations: MarketplaceNegotiation[];
+  partnerLeads: EnterprisePartnerLead[];
+  fxRates: FxRateMap;
+  fxUpdatedAt: string;
+}
+
+const globalForStore = globalThis as unknown as { __truckerMockStoreV5?: MockStore };
 
 export function getStore(): MockStore {
-  if (!globalForStore.__truckerMockStore) {
-    globalForStore.__truckerMockStore = {
+  if (!globalForStore.__truckerMockStoreV5) {
+    const now = Date.now();
+    const hoursAgo = (h: number) => new Date(now - h * 3600 * 1000).toISOString();
+    const minsAgo = (m: number) => new Date(now - m * 60 * 1000).toISOString();
+
+    const shp1Escrow = buildEscrowFundingJournal(145000);
+    const shp2Escrow = buildEscrowFundingJournal(380000);
+
+    // Seed Stream 1 (GL 4040): Active tenant SaaS & White-Label subscriptions
+    const subAlSaeedJournal = buildSubscriptionBillingJournal({
+      amountCents: 143_040,
+      tenantSlug: 'al-saeed-overland',
+      tierNameEn: 'Fleet Pro / 3PL Hybrid',
+      tierNameAr: 'باقة الأساطيل المتقدمة و3PL المزدوج',
+      billingCycle: 'ANNUAL',
+      invoiceNumber: 'SUB-2026-1001',
+    });
+    const subHadramoutJournal = buildSubscriptionBillingJournal({
+      amountCents: 449_100,
+      tenantSlug: 'hadramout-exports',
+      tierNameEn: 'White-Label Sovereign {slug}.trucker-ye.online',
+      tierNameAr: 'باقة الهوية الخاصة السيادية',
+      billingCycle: 'ANNUAL',
+      invoiceNumber: 'SUB-2026-1003',
+    });
+
+    // Seed Stream 2 (GL 4020) + Stream 4 (GL 4030 QuickPay & GL 1150 Fuel Advance)
+    const completedMarketplaceEscrow = buildEscrowFundingJournal(280_000);
+    const completedMarketplaceFuelAdv = buildFuelAdvanceJournal(84_000); // 30% fuel advance (under 40% cap)
+    const completedMarketplaceSplit = calculateEscrowSplit({
+      grossAmountCents: 280_000,
+      platformCommissionBps: 250, // Fleet Pro discounted 2.50% take-rate
+      fuelAdvanceCents: 84_000,
+      quickpayElected: true,
+      quickpayFeeBps: 175, // Fleet Pro discounted 1.75% 48h QuickPay fee
+    });
+    const completedMarketplaceSettle = buildEscrowSettlementJournal(completedMarketplaceSplit);
+
+    // Active fuel advance receivable on in-transit shipment shp-002 (GL 1150 active balance)
+    const activeFuelAdvanceJournal = buildFuelAdvanceJournal(114_000); // 30% of $3,800
+
+    // Seed Stream 3 (GL 4010 Gross Brokerage Revenue & GL 5010 Carrier Linehaul Cost = 14.5% spread)
+    const managedBrokerageEscrow = buildEscrowFundingJournal(620_000);
+    const managedBrokerageJournal = buildManagedBrokerageJournal({
+      shipperGrossCents: 620_000, // $6,200 shipper bill rate
+      carrierBuyRateCents: 530_100, // $5,301 carrier buy rate -> $899 (14.50%) net brokerage spread
+      shipmentRef: 'TRK-BRK-2026-0882',
+    });
+
+    globalForStore.__truckerMockStoreV5 = {
       users: [
         {
-          id: 'usr-admin-001',
-          email: 'admin@trucker-ye.online',
-          phone: '+967777100200',
+          id: 'usr-hybrid-001',
+          email: 'ops@alsaeed-freight.ye',
+          phone: '+967771223344',
           full_name_ar: 'أحمد السعيد',
           full_name_en: 'Ahmed Al-Saeed',
-          role: 'SHIPPER_ADMIN',
+          role: 'BROKER_AGENT',
+          active_role: 'CARRIER',
+          available_roles: ['CARRIER', 'SHIPPER', 'BROKER'],
           avatar_url: '',
+          bio_en: 'Managing Director at Al-Saeed Overland Freight — Hybrid Yemen/GCC Fleet & 3PL.',
+          bio_ar: 'المدير التنفيذي لشركة السعيد للنقل البري والوساطة اللوجستية.',
+          company_role_title: 'Managing Director (HYBRID 3PL)',
+          tenant_id: 'ten-alsaeed-01',
+          tenant_slug: 'al-saeed-overland',
+          tenant_name_en: 'Al-Saeed Overland Freight',
+          tenant_name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+          tenant_type: 'HYBRID',
+          linked_organizations: [
+            {
+              tenant_id: 'ten-alsaeed-01',
+              slug: 'al-saeed-overland',
+              name_en: 'Al-Saeed Overland Freight',
+              name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+              tenant_type: 'HYBRID',
+              roles: ['CARRIER', 'SHIPPER', 'BROKER'],
+            },
+          ],
           currency: 'USD',
+          payout_currency: 'USD',
           locale: 'ar',
-          password_hash: hashPassword('Trucker2026!'),
+          whatsapp_verified: true,
+          two_factor_enabled: false,
+          two_factor_method: 'WHATSAPP_OTP',
+          notification_preferences: { in_app: true, whatsapp: true, email: true },
+          kyc_verified: true,
+          onboarding_completed: true,
+          password_hash: hashPasswordScrypt('Trucker2026!'),
+        },
+        {
+          id: 'usr-shipper-002',
+          email: 'logistics@yemengrain.ye',
+          phone: '+967777889900',
+          full_name_ar: 'خالد الشرعبي',
+          full_name_en: 'Khaled Al-Sharabi',
+          role: 'SHIPPER_ADMIN',
+          active_role: 'SHIPPER',
+          available_roles: ['SHIPPER'],
+          avatar_url: '',
+          bio_en: 'Procurement & Freight Dispatch Lead — Yemen Grain & Food Traders.',
+          bio_ar: 'مسؤول المشتريات والشحن — المجموعة اليمنية لتجارة الحبوب.',
+          company_role_title: 'Logistics Manager',
+          tenant_id: 'ten-grain-02',
+          tenant_slug: 'yemen-grain-traders',
+          tenant_name_en: 'Yemen Grain & Food Traders',
+          tenant_name_ar: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+          tenant_type: 'SHIPPER',
+          linked_organizations: [
+            {
+              tenant_id: 'ten-grain-02',
+              slug: 'yemen-grain-traders',
+              name_en: 'Yemen Grain & Food Traders',
+              name_ar: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+              tenant_type: 'SHIPPER',
+              roles: ['SHIPPER'],
+            },
+          ],
+          currency: 'SAR',
+          payout_currency: 'USD',
+          locale: 'ar',
+          whatsapp_verified: true,
+          two_factor_enabled: false,
+          two_factor_method: 'WHATSAPP_OTP',
+          notification_preferences: { in_app: true, whatsapp: true, email: true },
+          kyc_verified: true,
+          onboarding_completed: true,
+          password_hash: hashPasswordScrypt('Shipper2026!'),
+        },
+        {
+          id: 'usr-admin-003',
+          email: 'admin@trucker-ye.online',
+          phone: '+967777100200',
+          full_name_ar: 'إدارة منصة تراكر أُو إس',
+          full_name_en: 'Trucker OS Platform Admin',
+          role: 'SUPER_ADMIN',
+          active_role: 'ADMIN',
+          available_roles: ['ADMIN', 'SHIPPER', 'CARRIER'],
+          avatar_url: '',
+          bio_en: 'Super Admin & Treasury Operations Desk — trucker-ye.online.',
+          bio_ar: 'الإدارة العليا ومكتب عمليات الخزينة والضمان المالي.',
+          company_role_title: 'Platform Super Admin',
+          tenant_id: 'ten-platform-00',
+          tenant_slug: 'al-saeed-overland',
+          tenant_name_en: 'Trucker OS Platform',
+          tenant_name_ar: 'منصة تراكر أُو إس',
+          tenant_type: 'PLATFORM',
+          linked_organizations: [
+            {
+              tenant_id: 'ten-platform-00',
+              slug: 'al-saeed-overland',
+              name_en: 'Trucker OS Platform',
+              name_ar: 'منصة تراكر أُو إس',
+              tenant_type: 'PLATFORM',
+              roles: ['ADMIN', 'SHIPPER', 'CARRIER'],
+            },
+          ],
+          currency: 'USD',
+          payout_currency: 'USD',
+          locale: 'en',
+          whatsapp_verified: true,
+          two_factor_enabled: true,
+          two_factor_method: 'WHATSAPP_OTP',
+          notification_preferences: { in_app: true, whatsapp: true, email: true },
+          kyc_verified: true,
+          onboarding_completed: true,
+          password_hash: hashPasswordScrypt('Admin2026!'),
+        },
+        {
+          id: 'usr-platops-004',
+          email: 'platform-ops@trucker-ye.online',
+          phone: '+967777100255',
+          full_name_ar: 'سارة المقطري — عمليات المنصة',
+          full_name_en: 'Sara Al-Maqtari (Platform Ops)',
+          role: 'PLATFORM_OPS',
+          active_role: 'ADMIN',
+          available_roles: ['ADMIN'],
+          avatar_url: '',
+          bio_en: 'Platform Trust, KYB Verification & Dispute Moderation Lead — trucker-ye.online.',
+          bio_ar: 'مسؤولة التوثيق ومكافحة الاحتيال ومراقبة جودة الممرات — تراكر أُو إس.',
+          company_role_title: 'Platform Operations & Trust Lead',
+          tenant_id: 'ten-platform-00',
+          tenant_slug: 'al-saeed-overland',
+          tenant_name_en: 'Trucker OS Trust & Safety',
+          tenant_name_ar: 'عمليات وثقة منصة تراكر أُو إس',
+          tenant_type: 'PLATFORM',
+          linked_organizations: [
+            {
+              tenant_id: 'ten-platform-00',
+              slug: 'al-saeed-overland',
+              name_en: 'Trucker OS Trust & Safety',
+              name_ar: 'عمليات وثقة منصة تراكر أُو إس',
+              tenant_type: 'PLATFORM',
+              roles: ['ADMIN'],
+            },
+          ],
+          currency: 'USD',
+          payout_currency: 'USD',
+          locale: 'en',
+          whatsapp_verified: true,
+          two_factor_enabled: false,
+          two_factor_method: 'WHATSAPP_OTP',
+          notification_preferences: { in_app: true, whatsapp: true, email: true },
+          kyc_verified: true,
+          onboarding_completed: true,
+          password_hash: hashPasswordScrypt('PlatformOps2026!'),
         },
       ],
-      resetOtps: new Map<string, string>(),
+      tenants: [...SEEDED_TENANTS],
       trucks: [
         {
           id: 'trk-001',
+          slug: normalizeSlug('YE-SAN-41092'),
           plate: 'YE-SAN-41092',
           model: 'Mercedes Actros 3340',
           type: 'FLATBED_12M',
           driver: 'صالح الحداد (+967771223344)',
           license: 'YE-HVY-8821',
           rate: 42000,
+          perKmRateCents: 225,
+          payloadKg: 30000,
           status: 'AVAILABLE_NOW',
+          city_en: "Sana'a",
+          city_ar: 'صنعاء',
+          corridorLabelEn: "Al Hudaydah ↔ Sana'a ↔ Aden",
+          corridorLabelAr: 'الحديدة ↔ صنعاء ↔ عدن',
+          carrier_slug: 'al-saeed-overland',
+          carrier_name_en: 'Al-Saeed Overland Freight',
+          carrier_name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+          gcc_cross_border_approved: true,
+          has_reefer_unit: false,
+          imageUrl: '/images/hero_yemen_gcc_corridor.jpg',
           latitude: 15.3694,
           longitude: 44.191,
         },
         {
           id: 'trk-002',
+          slug: normalizeSlug('YE-ADE-88214'),
           plate: 'YE-ADE-88214',
           model: 'Volvo FH16 540 Reefer',
           type: 'REEFER_53',
           driver: 'ماجد باوزير (+967733445566)',
           license: 'YE-HVY-4410',
           rate: 55000,
+          perKmRateCents: 310,
+          payloadKg: 26000,
           status: 'AVAILABLE_NOW',
+          city_en: 'Aden Port',
+          city_ar: 'ميناء عدن',
+          corridorLabelEn: 'Aden Free Zone ↔ Jeddah',
+          corridorLabelAr: 'المنطقة الحرة عدن ↔ جدة',
+          carrier_slug: 'hadramout-exports',
+          carrier_name_en: 'Hadramout Cold-Chain & Exports',
+          carrier_name_ar: 'حضرموت للتصدير وسلاسل التبريد',
+          gcc_cross_border_approved: true,
+          has_reefer_unit: true,
+          imageUrl: '/images/media_reefer_cold_chain.jpg',
           latitude: 12.7855,
           longitude: 45.0187,
         },
         {
           id: 'trk-003',
+          slug: normalizeSlug('SA-RYD-7741'),
           plate: 'SA-RYD-7741',
           model: 'Scania R450 Highline',
           type: 'CURTAINSIDE',
           driver: 'فهد القحطاني (+966501122334)',
           license: 'SA-GCC-9912',
           rate: 48000,
+          perKmRateCents: 260,
+          payloadKg: 28500,
           status: 'AVAILABLE_SOON',
+          city_en: 'Al Wadeeah Border',
+          city_ar: 'منفذ الوديعة',
+          corridorLabelEn: 'Riyadh ↔ Al Wadeeah ↔ Marib',
+          corridorLabelAr: 'الرياض ↔ منفذ الوديعة ↔ مأرب',
+          carrier_slug: 'gulf-corridor-logistics',
+          carrier_name_en: 'Gulf Corridor Heavy Logistics',
+          carrier_name_ar: 'لوجستيات الممر الخليجي للنقل الثقيل',
+          gcc_cross_border_approved: true,
+          has_reefer_unit: false,
+          imageUrl: '/images/media_border_customs_crossdock.jpg',
           latitude: 16.9522,
           longitude: 47.0689,
         },
-      ],
+        {
+          id: 'trk-004',
+          slug: normalizeSlug('YE-HOD-30518'),
+          plate: 'YE-HOD-30518',
+          model: 'MAN TGS 33.440 Container Chassis',
+          type: 'CONTAINER_CHASSIS_40FT',
+          driver: 'علي الشامي (+967772901122)',
+          license: 'YE-HVY-5520',
+          rate: 46000,
+          perKmRateCents: 245,
+          payloadKg: 34000,
+          status: 'AVAILABLE_NOW',
+          city_en: 'Al Hudaydah',
+          city_ar: 'الحديدة',
+          corridorLabelEn: "Al Hudaydah Port ↔ Sana'a & Taiz",
+          corridorLabelAr: 'ميناء الحديدة ↔ صنعاء وتعز',
+          carrier_slug: 'al-saeed-overland',
+          carrier_name_en: 'Al-Saeed Overland Freight',
+          carrier_name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+          gcc_cross_border_approved: false,
+          has_reefer_unit: false,
+          imageUrl: '/images/media_aden_port_terminal.jpg',
+          latitude: 14.798,
+          longitude: 42.9545,
+        },
+        {
+          id: 'trk-005',
+          slug: normalizeSlug('OM-SLL-6129'),
+          plate: 'OM-SLL-6129',
+          model: 'Volvo FMX 500 Heavy Lowbed',
+          type: 'LOWBED_HEAVY',
+          driver: 'سالم الكثيري (+96891234567)',
+          license: 'OM-GCC-3104',
+          rate: 69000,
+          perKmRateCents: 410,
+          payloadKg: 55000,
+          status: 'AVAILABLE_NOW',
+          city_en: 'Salalah / Shahn',
+          city_ar: 'صلالة / منفذ شحن',
+          corridorLabelEn: 'Salalah ↔ Shahn ↔ Al Mukalla',
+          corridorLabelAr: 'صلالة ↔ منفذ شحن ↔ المكلا',
+          carrier_slug: 'gulf-corridor-logistics',
+          carrier_name_en: 'Gulf Corridor Heavy Logistics',
+          carrier_name_ar: 'لوجستيات الممر الخليجي للنقل الثقيل',
+          gcc_cross_border_approved: true,
+          has_reefer_unit: false,
+          imageUrl: '/images/hero_yemen_gcc_corridor.jpg',
+          latitude: 17.7751,
+          longitude: 52.4956,
+        },
+        {
+          id: 'trk-006',
+          slug: normalizeSlug('YE-MAR-21904'),
+          plate: 'YE-MAR-21904',
+          model: 'Mercedes Arocs 4145 Fuel Tanker',
+          type: 'FUEL_TANKER',
+          driver: 'حسين المرادي (+967711884422)',
+          license: 'YE-ADR-7102',
+          rate: 52000,
+          perKmRateCents: 320,
+          payloadKg: 32000,
+          status: 'EN_ROUTE_LOADED',
+          city_en: 'Marib',
+          city_ar: 'مأرب',
+          corridorLabelEn: 'Marib ↔ Aden & Al Mukalla',
+          corridorLabelAr: 'مأرب ↔ عدن والمكلا',
+          carrier_slug: 'al-saeed-overland',
+          carrier_name_en: 'Al-Saeed Overland Freight',
+          carrier_name_ar: 'شركة السعيد للنقل البري واللوجستيات',
+          gcc_cross_border_approved: false,
+          has_reefer_unit: false,
+          trailerSpec: '36,000L Insulated ADR Tanker',
+          complianceItems: buildDefaultComplianceItems({ gccApproved: false, hasReefer: false }),
+          lastPingAt: minsAgo(4),
+          imageUrl: '/images/media_border_customs_crossdock.jpg',
+          latitude: 15.4542,
+          longitude: 45.3269,
+        },
+      ].map((tr) => ({
+        ...tr,
+        trailerSpec:
+          tr.trailerSpec ||
+          (tr.has_reefer_unit
+            ? '53ft ThermoKing Tri-Axle Reefer'
+            : tr.type === 'LOWBED_HEAVY'
+              ? '4-Axle Hydraulic Heavy Lowbed'
+              : '12m Tri-Axle Reinforced Trailer'),
+        complianceItems:
+          tr.complianceItems ||
+          buildDefaultComplianceItems({
+            gccApproved: Boolean(tr.gcc_cross_border_approved),
+            hasReefer: Boolean(tr.has_reefer_unit),
+          }),
+        lastPingAt: tr.lastPingAt || minsAgo(3),
+      })),
       shipments: [
         {
           id: 'shp-001',
+          slug: normalizeSlug('TRK-YE-2026-1001'),
           ref: 'TRK-YE-2026-1001',
+          trackingToken: 'TRK-YE-2026-1001',
+          bookingMode: 'PUBLIC_BID',
           titleEn: '24 Pallets Wheat Flour & Sugar',
           titleAr: '24 طبلية دقيق قمح وسكر',
           route: "Al Hudaydah Port -> Sana'a Industrial Zone",
-          bids: 4,
-          status: 'PUBLISHED',
+          routeAr: 'ميناء الحديدة ← المنطقة الصناعية صنعاء',
+          originHubCode: 'YE-HOD',
+          destinationHubCode: 'YE-SAH',
+          cargoWeightKg: 24000,
+          requiredTruckType: 'FLATBED_12M',
+          commodityCategory: 'FOOD_STAPLES',
+          urgency: 'URGENT',
+          distanceKm: 230,
+          pickupWindowEn: 'Today 16:00 AST',
+          pickupWindowAr: 'اليوم 4:00 مساءً',
+          bids: 2,
+          status: 'BIDDING',
           rate: 145000,
+          escrowStatus: 'FUNDED',
+          shipperSlug: 'yemen-grain-traders',
+          shipperNameEn: 'Yemen Grain & Food Traders',
+          shipperNameAr: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+          contactPhone: '+967777889900',
+          skuItems: [
+            {
+              skuCode: 'FLR-50KG-01',
+              descriptionEn: 'Fortified Wheat Flour (50kg sacks)',
+              descriptionAr: 'دقيق قمح مدعم (أكياس 50 كجم)',
+              quantity: 16,
+              uom: 'PALLET',
+              weightKg: 16000,
+            },
+            {
+              skuCode: 'SGR-50KG-02',
+              descriptionEn: 'Refined White Sugar',
+              descriptionAr: 'سكر أبيض مكرر',
+              quantity: 8,
+              uom: 'PALLET',
+              weightKg: 8000,
+            },
+          ],
+          requiresTempControl: false,
+          targetTempCelsius: null,
+          fuelAdvanceCents: 0,
+          quickpayElected: false,
+          telemetryHealth: 'ON_TIME',
+          imageUrl: '/images/media_aden_port_terminal.jpg',
         },
         {
           id: 'shp-002',
+          slug: normalizeSlug('TRK-GCC-2026-1002'),
           ref: 'TRK-GCC-2026-1002',
+          trackingToken: 'TRK-GCC-2026-1002',
+          bookingMode: 'MANAGED_RATE',
           titleEn: 'Chilled Pharmaceuticals (+4°C)',
           titleAr: 'أدوية ومستلزمات طبية مبردة (+4°C)',
           route: 'Jeddah Seaport -> Aden Free Zone',
-          bids: 3,
-          status: 'PUBLISHED',
+          routeAr: 'ميناء جدة ← المنطقة الحرة عدن',
+          originHubCode: 'SA-JED',
+          destinationHubCode: 'YE-ADE',
+          cargoWeightKg: 18500,
+          requiredTruckType: 'REEFER_53',
+          commodityCategory: 'PHARMA_COLD_CHAIN',
+          urgency: 'CRITICAL',
+          distanceKm: 1380,
+          pickupWindowEn: 'Dispatched & En Route',
+          pickupWindowAr: 'تم التحميل وفي الطريق',
+          bids: 1,
+          status: 'IN_TRANSIT',
           rate: 380000,
+          escrowStatus: 'FUNDED',
+          shipperSlug: 'hadramout-exports',
+          shipperNameEn: 'Hadramout Cold-Chain & Exports',
+          shipperNameAr: 'حضرموت للتصدير وسلاسل التبريد',
+          assignedTruckId: 'trk-002',
+          assignedTruckPlate: 'YE-ADE-88214',
+          assignedCarrierSlug: 'al-saeed-overland',
+          assignedCarrierNameEn: 'Al-Saeed Overland Freight',
+          assignedCarrierNameAr: 'شركة السعيد للنقل البري واللوجستيات',
+          driverName: 'ماجد باوزير (+967733445566)',
+          contactPhone: '+967733445566',
+          skuItems: [
+            {
+              skuCode: 'PHR-VAC-4C',
+              descriptionEn: 'Temperature-Controlled Medical Cartons (+4°C)',
+              descriptionAr: 'كرتونات أدوية ومستلزمات مبردة (+4°C)',
+              quantity: 320,
+              uom: 'CARTON',
+              weightKg: 18500,
+            },
+          ],
+          requiresTempControl: true,
+          targetTempCelsius: 4.0,
+          deliveryConfirmedByShipper: false,
+          fuelAdvanceCents: 0,
+          quickpayElected: false,
+          telemetryHealth: 'ON_TIME',
+          imageUrl: '/images/media_reefer_cold_chain.jpg',
+        },
+        {
+          id: 'shp-003',
+          slug: normalizeSlug('TRK-GCC-2026-1003'),
+          ref: 'TRK-GCC-2026-1003',
+          trackingToken: 'TRK-GCC-2026-1003',
+          bookingMode: 'PUBLIC_BID',
+          titleEn: '18 Solar Inverters & Lithium Battery Racks',
+          titleAr: '18 عاكس طاقة شمسية وبطاريات ليثيوم',
+          route: 'Riyadh Dry Port -> Al Wadeeah -> Marib',
+          routeAr: 'الميناء الجاف بالرياض ← منفذ الوديعة ← مأرب',
+          originHubCode: 'SA-RUH',
+          destinationHubCode: 'YE-MAR',
+          cargoWeightKg: 16200,
+          requiredTruckType: 'CURTAINSIDE',
+          commodityCategory: 'SOLAR_ENERGY',
+          urgency: 'URGENT',
+          distanceKm: 1120,
+          pickupWindowEn: 'Tomorrow 08:00 AST',
+          pickupWindowAr: 'غداً 8:00 صباحاً',
+          bids: 2,
+          status: 'BIDDING',
+          rate: 295000,
+          escrowStatus: 'PENDING_FUNDING',
+          shipperSlug: 'al-saeed-overland',
+          shipperNameEn: 'Al-Saeed Overland Freight',
+          shipperNameAr: 'شركة السعيد للنقل البري واللوجستيات',
+          contactPhone: '+967771223344',
+          skuItems: [
+            {
+              skuCode: 'SOL-INV-50KW',
+              descriptionEn: 'Hybrid Industrial Solar Inverters',
+              descriptionAr: 'عواكس طاقة شمسية صناعية هجينة',
+              quantity: 18,
+              uom: 'PALLET',
+              weightKg: 16200,
+            },
+          ],
+          requiresTempControl: false,
+          targetTempCelsius: null,
+          fuelAdvanceCents: 0,
+          quickpayElected: false,
+          telemetryHealth: 'WEATHER_TRAFFIC_RISK',
+          imageUrl: '/images/media_border_customs_crossdock.jpg',
+        },
+        {
+          id: 'shp-004',
+          slug: normalizeSlug('TRK-YE-2026-1004'),
+          ref: 'TRK-YE-2026-1004',
+          trackingToken: 'TRK-YE-2026-1004',
+          bookingMode: 'MANAGED_RATE',
+          titleEn: '40ft High-Cube Commercial Electronics Container',
+          titleAr: 'حاوية 40 قدم أجهزة ومعدات تجارية',
+          route: 'Aden Port Terminal -> Taiz Industrial Hub',
+          routeAr: 'محطة ميناء عدن ← المنطقة الصناعية تعز',
+          originHubCode: 'YE-ADE',
+          destinationHubCode: 'YE-TAI',
+          cargoWeightKg: 27400,
+          requiredTruckType: 'CONTAINER_CHASSIS_40FT',
+          commodityCategory: 'CONTAINERIZED_RETAIL',
+          urgency: 'STANDARD',
+          distanceKm: 185,
+          pickupWindowEn: 'Next 24 Hours',
+          pickupWindowAr: 'خلال 24 ساعة',
+          bids: 1,
+          status: 'PUBLISHED',
+          rate: 128000,
+          escrowStatus: 'PENDING_FUNDING',
+          shipperSlug: 'yemen-grain-traders',
+          shipperNameEn: 'Yemen Grain & Food Traders',
+          shipperNameAr: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+          contactPhone: '+967777889900',
+          skuItems: [
+            {
+              skuCode: 'CNT-40HC-04',
+              descriptionEn: 'Sealed 40ft High-Cube Electronics Container',
+              descriptionAr: 'حاوية 40 قدم مختومة أجهزة تجارية',
+              quantity: 1,
+              uom: 'CONTAINER_40FT',
+              weightKg: 27400,
+            },
+          ],
+          requiresTempControl: false,
+          targetTempCelsius: null,
+          fuelAdvanceCents: 0,
+          quickpayElected: false,
+          telemetryHealth: 'ON_TIME',
+          imageUrl: '/images/media_aden_port_terminal.jpg',
+        },
+        {
+          id: 'shp-005',
+          slug: normalizeSlug('TRK-GCC-2026-1005'),
+          ref: 'TRK-GCC-2026-1005',
+          trackingToken: 'TRK-GCC-2026-1005',
+          bookingMode: 'PUBLIC_BID',
+          titleEn: 'Heavy Excavator & Construction Transformers',
+          titleAr: 'حفار ثقيل ومحولات كهربائية إنشائية',
+          route: 'Salalah Port -> Shahn Border -> Al Mukalla',
+          routeAr: 'ميناء صلالة ← منفذ شحن ← المكلا',
+          originHubCode: 'OM-SLL',
+          destinationHubCode: 'YE-RIY',
+          cargoWeightKg: 42000,
+          requiredTruckType: 'LOWBED_HEAVY',
+          commodityCategory: 'HEAVY_MACHINERY',
+          urgency: 'STANDARD',
+          distanceKm: 640,
+          pickupWindowEn: 'Within 48 Hours',
+          pickupWindowAr: 'خلال 48 ساعة',
+          bids: 1,
+          status: 'PUBLISHED',
+          rate: 440000,
+          escrowStatus: 'PENDING_FUNDING',
+          shipperSlug: 'hadramout-exports',
+          shipperNameEn: 'Hadramout Cold-Chain & Exports',
+          shipperNameAr: 'حضرموت للتصدير وسلاسل التبريد',
+          contactPhone: '+967733445566',
+          skuItems: [
+            {
+              skuCode: 'EQP-EXC-320',
+              descriptionEn: 'CAT 320D Hydraulic Excavator + 2 Transformers',
+              descriptionAr: 'حفار هيدروليكي كاتربيلر + محولان كهربائيان',
+              quantity: 3,
+              uom: 'UNIT',
+              weightKg: 42000,
+            },
+          ],
+          requiresTempControl: false,
+          targetTempCelsius: null,
+          fuelAdvanceCents: 0,
+          quickpayElected: false,
+          telemetryHealth: 'ON_TIME',
+          imageUrl: '/images/hero_yemen_gcc_corridor.jpg',
         },
       ],
+      bids: [
+        {
+          id: 'bid-101',
+          shipmentId: 'shp-001',
+          carrierSlug: 'al-saeed-overland',
+          carrierNameEn: 'Al-Saeed Overland Freight',
+          carrierNameAr: 'شركة السعيد للنقل البري واللوجستيات',
+          truckId: 'trk-001',
+          truckPlate: 'YE-SAN-41092',
+          offeredRateCents: 142000,
+          transitHoursEstimate: 7,
+          notes: 'Actros 12m flatbed staged 15 min from Al Hudaydah port gate with tarps & chains.',
+          status: 'SUBMITTED',
+          createdAt: hoursAgo(3),
+          updatedAt: hoursAgo(3),
+        },
+        {
+          id: 'bid-102',
+          shipmentId: 'shp-001',
+          carrierSlug: 'gulf-corridor-logistics',
+          carrierNameEn: 'Gulf Corridor Heavy Logistics',
+          carrierNameAr: 'لوجستيات الممر الخليجي للنقل الثقيل',
+          truckId: 'trk-003',
+          truckPlate: 'SA-RYD-7741',
+          offeredRateCents: 148500,
+          transitHoursEstimate: 8,
+          notes: 'Curtainside unit available with full transit cargo insurance.',
+          status: 'SUBMITTED',
+          createdAt: hoursAgo(2),
+          updatedAt: hoursAgo(2),
+        },
+        {
+          id: 'bid-103',
+          shipmentId: 'shp-003',
+          carrierSlug: 'gulf-corridor-logistics',
+          carrierNameEn: 'Gulf Corridor Heavy Logistics',
+          carrierNameAr: 'لوجستيات الممر الخليجي للنقل الثقيل',
+          truckId: 'trk-003',
+          truckPlate: 'SA-RYD-7741',
+          offeredRateCents: 289000,
+          transitHoursEstimate: 30,
+          notes: 'GCC-approved Scania R450 ready at Riyadh Dry Port with customs manifest.',
+          status: 'SUBMITTED',
+          createdAt: hoursAgo(5),
+          updatedAt: hoursAgo(5),
+        },
+      ],
+      rentals: [
+        {
+          id: 'rnt-201',
+          referenceCode: 'RNT-2026-201',
+          truckId: 'trk-001',
+          truckPlate: 'YE-SAN-41092',
+          truckModel: 'Mercedes Actros 3340',
+          carrierSlug: 'al-saeed-overland',
+          carrierNameEn: 'Al-Saeed Overland Freight',
+          carrierNameAr: 'شركة السعيد للنقل البري واللوجستيات',
+          shipperSlug: 'yemen-grain-traders',
+          shipperNameEn: 'Yemen Grain & Food Traders',
+          shipperNameAr: 'المجموعة اليمنية لتجارة الحبوب والغذاء',
+          originHubCode: 'YE-ADE',
+          destinationHubCode: 'YE-SAH',
+          days: 3,
+          dailyRateCents: 42000,
+          totalRateCents: 126000,
+          status: 'PENDING_CARRIER',
+          notes: 'Dedicated 3-day flatbed charter for grain warehouse replenishment Aden -> Sanaa.',
+          createdAt: hoursAgo(1.5),
+          updatedAt: hoursAgo(1.5),
+        },
+      ],
+      documents: [
+        {
+          id: 'doc-seed-001',
+          shipmentId: 'shp-002',
+          category: 'EBOL',
+          fileName: 'Jeddah-Aden-Pharma-eBOL-1002.jpg',
+          fileUrl: '/images/media_reefer_cold_chain.jpg',
+          mimeType: 'image/jpeg',
+          notes: 'Signed customs manifest & reefer temperature calibration certificate (+4.0°C).',
+          uploadedByName: 'Ahmed Al-Saeed',
+          uploadedByRole: 'CARRIER',
+          uploadedAt: hoursAgo(14),
+        },
+        {
+          id: 'doc-seed-002',
+          shipmentId: 'shp-002',
+          category: 'SEAL_PHOTO',
+          fileName: 'Container-Seal-YE-ADE-88214.jpg',
+          fileUrl: '/images/media_border_customs_crossdock.jpg',
+          mimeType: 'image/jpeg',
+          notes: 'High-security bolt seal #SL-99412 verified at Jeddah departure gate.',
+          uploadedByName: 'Majed Bawazir',
+          uploadedByRole: 'DRIVER',
+          uploadedAt: hoursAgo(13.5),
+        },
+      ],
+      auditEvents: [
+        {
+          id: 'aud-001',
+          shipmentId: 'shp-001',
+          eventType: 'PUBLISHED',
+          toStatus: 'PUBLISHED',
+          actorName: 'Fatima Al-Khamisi',
+          actorRole: 'SHIPPER',
+          titleEn: 'Shipment published to Yemen & GCC open marketplace',
+          titleAr: 'تم نشر الشحنة في السوق المفتوح لليمن والخليج',
+          createdAt: hoursAgo(6),
+        },
+        {
+          id: 'aud-002',
+          shipmentId: 'shp-001',
+          eventType: 'ESCROW_FUNDED',
+          fromStatus: 'PUBLISHED',
+          toStatus: 'BIDDING',
+          actorName: 'Fatima Al-Khamisi',
+          actorRole: 'SHIPPER',
+          titleEn: 'Shipper escrow trust funded ($1,450.00)',
+          titleAr: 'تم تمويل حساب الضمان المالي للشحنة ($1,450.00)',
+          createdAt: hoursAgo(5.5),
+        },
+        {
+          id: 'aud-003',
+          shipmentId: 'shp-002',
+          eventType: 'ESCROW_FUNDED',
+          fromStatus: 'ASSIGNED',
+          toStatus: 'ESCROW_FUNDED',
+          actorName: 'Hadramout Cold-Chain Dispatch',
+          actorRole: 'SHIPPER',
+          titleEn: 'Milestone escrow funded ($3,800.00) & carrier dispatched',
+          titleAr: 'تم تمويل الضمان المالي ($3,800.00) وتوجيه الناقل',
+          createdAt: hoursAgo(16),
+        },
+        {
+          id: 'aud-004',
+          shipmentId: 'shp-002',
+          eventType: 'CHECKPOINT',
+          fromStatus: 'AT_PICKUP',
+          toStatus: 'IN_TRANSIT',
+          actorName: 'Majed Bawazir',
+          actorRole: 'DRIVER',
+          titleEn: 'Departed Jeddah Seaport geofence (+4.0°C sealed)',
+          titleAr: 'مغادرة نطاق ميناء جدة الجغرافي (التبريد +4.0°C)',
+          latitude: 21.4858,
+          longitude: 39.1925,
+          createdAt: hoursAgo(13),
+        },
+        {
+          id: 'aud-005',
+          shipmentId: 'shp-002',
+          eventType: 'CHECKPOINT',
+          fromStatus: 'IN_TRANSIT',
+          toStatus: 'IN_TRANSIT',
+          actorName: 'Majed Bawazir',
+          actorRole: 'DRIVER',
+          titleEn: 'Cleared Al Wadeeah Customs Crossing — southbound toward Aden',
+          titleAr: 'عبور منفذ الوديعة الجمركي بنجاح — التوجه جنوباً نحو عدن',
+          latitude: 16.9522,
+          longitude: 47.0689,
+          createdAt: hoursAgo(2),
+        },
+      ],
+      telemetryPings: [
+        {
+          id: 'png-001',
+          truckId: 'trk-002',
+          shipmentId: 'shp-002',
+          latitude: 21.4858,
+          longitude: 39.1925,
+          speedKmh: 4,
+          headingDeg: 148,
+          reeferTempCelsius: 4.0,
+          hosRemainingHours: 10.5,
+          geofenceState: 'ARRIVED_PICKUP',
+          healthStatus: 'ON_TIME',
+          checkpointNoteEn: 'Checked in at Jeddah Seaport Cold Dock',
+          checkpointNoteAr: 'تسجيل الوصول في رصيف التبريد بميناء جدة',
+          recordedAt: hoursAgo(14),
+        },
+        {
+          id: 'png-002',
+          truckId: 'trk-002',
+          shipmentId: 'shp-002',
+          latitude: 18.2164,
+          longitude: 42.5053,
+          speedKmh: 76,
+          headingDeg: 142,
+          reeferTempCelsius: 4.1,
+          hosRemainingHours: 7.4,
+          geofenceState: 'IN_TRANSIT',
+          healthStatus: 'ON_TIME',
+          checkpointNoteEn: 'Passing Abha / Khamis Mushait southern highway',
+          checkpointNoteAr: 'عبور الطريق الجنوبي عبر أبها وخميس مشيط',
+          recordedAt: hoursAgo(8),
+        },
+        {
+          id: 'png-003',
+          truckId: 'trk-002',
+          shipmentId: 'shp-002',
+          latitude: 16.9522,
+          longitude: 47.0689,
+          speedKmh: 12,
+          headingDeg: 196,
+          reeferTempCelsius: 4.2,
+          hosRemainingHours: 6.2,
+          geofenceState: 'AT_BORDER',
+          healthStatus: 'ON_TIME',
+          checkpointNoteEn: 'Al Wadeeah Border customs green-lane release',
+          checkpointNoteAr: 'تخليص جمركي عبر المسار السريع في منفذ الوديعة',
+          recordedAt: hoursAgo(2),
+        },
+        {
+          id: 'png-004',
+          truckId: 'trk-002',
+          shipmentId: 'shp-002',
+          latitude: 14.98,
+          longitude: 45.82,
+          speedKmh: 68,
+          headingDeg: 204,
+          reeferTempCelsius: 4.1,
+          hosRemainingHours: 5.1,
+          geofenceState: 'IN_TRANSIT',
+          healthStatus: 'ON_TIME',
+          checkpointNoteEn: 'En route on Marib–Shabwah–Aden corridor',
+          checkpointNoteAr: 'في الطريق عبر ممر مأرب — شبوة — عدن',
+          recordedAt: minsAgo(6),
+        },
+      ],
+      journalEntries: [
+        {
+          id: 'je-seed-001',
+          entryNumber: 'JE-2026-1001',
+          referenceType: 'ESCROW_FUND',
+          referenceId: 'shp-001',
+          descriptionEn: 'Escrow funding deposit for TRK-YE-2026-1001',
+          descriptionAr: 'إيداع الضمان المالي للشحنة TRK-YE-2026-1001',
+          totalDebitCents: shp1Escrow.validation.totalDebitCents,
+          totalCreditCents: shp1Escrow.validation.totalCreditCents,
+          isBalanced: shp1Escrow.validation.isValid,
+          postedByName: 'Fatima Al-Khamisi',
+          postedByRole: 'SHIPPER',
+          postedAt: hoursAgo(5.5),
+          lines: shp1Escrow.lines,
+        },
+        {
+          id: 'je-seed-002',
+          entryNumber: 'JE-2026-1002',
+          referenceType: 'ESCROW_FUND',
+          referenceId: 'shp-002',
+          descriptionEn: 'Escrow funding deposit for TRK-GCC-2026-1002',
+          descriptionAr: 'إيداع الضمان المالي للشحنة TRK-GCC-2026-1002',
+          totalDebitCents: shp2Escrow.validation.totalDebitCents,
+          totalCreditCents: shp2Escrow.validation.totalCreditCents,
+          isBalanced: shp2Escrow.validation.isValid,
+          postedByName: 'Hadramout Cold-Chain Dispatch',
+          postedByRole: 'SHIPPER',
+          postedAt: hoursAgo(16),
+          lines: shp2Escrow.lines,
+        },
+        {
+          id: 'je-seed-003',
+          entryNumber: 'JE-2026-1003',
+          referenceType: 'FUEL_ADVANCE',
+          referenceId: 'shp-002',
+          descriptionEn: '30% Carrier Fuel Advance disbursed for TRK-GCC-2026-1002 (under 40% cap)',
+          descriptionAr: 'صرف سلفة وقود للناقل (30% ضمن حد 40%) للشحنة TRK-GCC-2026-1002',
+          totalDebitCents: activeFuelAdvanceJournal.validation.totalDebitCents,
+          totalCreditCents: activeFuelAdvanceJournal.validation.totalCreditCents,
+          isBalanced: activeFuelAdvanceJournal.validation.isValid,
+          postedByName: 'Ahmed Al-Saeed',
+          postedByRole: 'CARRIER',
+          postedAt: hoursAgo(14),
+          lines: activeFuelAdvanceJournal.lines,
+        },
+        {
+          id: 'je-seed-004',
+          entryNumber: 'JE-2026-1004',
+          referenceType: 'ESCROW_FUND',
+          referenceId: 'shp-hist-991',
+          descriptionEn: 'Escrow deposit for completed Open Marketplace load TRK-YE-2026-0991',
+          descriptionAr: 'إيداع ضمان مالي لشحنة السوق المفتوح المكتملة TRK-YE-2026-0991',
+          totalDebitCents: completedMarketplaceEscrow.validation.totalDebitCents,
+          totalCreditCents: completedMarketplaceEscrow.validation.totalCreditCents,
+          isBalanced: completedMarketplaceEscrow.validation.isValid,
+          postedByName: 'Yemen Grain Traders Finance',
+          postedByRole: 'SHIPPER',
+          postedAt: hoursAgo(42),
+          lines: completedMarketplaceEscrow.lines,
+        },
+        {
+          id: 'je-seed-005',
+          entryNumber: 'JE-2026-1005',
+          referenceType: 'FUEL_ADVANCE',
+          referenceId: 'shp-hist-991',
+          descriptionEn: 'Fuel advance disbursed on Open Marketplace load TRK-YE-2026-0991',
+          descriptionAr: 'صرف سلفة وقود لشحنة السوق المفتوح TRK-YE-2026-0991',
+          totalDebitCents: completedMarketplaceFuelAdv.validation.totalDebitCents,
+          totalCreditCents: completedMarketplaceFuelAdv.validation.totalCreditCents,
+          isBalanced: completedMarketplaceFuelAdv.validation.isValid,
+          postedByName: 'Ahmed Al-Saeed',
+          postedByRole: 'CARRIER',
+          postedAt: hoursAgo(38),
+          lines: completedMarketplaceFuelAdv.lines,
+        },
+        {
+          id: 'je-seed-006',
+          entryNumber: 'JE-2026-1006',
+          referenceType: 'ESCROW_SETTLEMENT',
+          referenceId: 'shp-hist-991',
+          descriptionEn: 'Open Marketplace settlement (2.50% Fleet Pro take-rate + 1.75% QuickPay) — TRK-YE-2026-0991',
+          descriptionAr: 'تسوية السوق المفتوح (عمولة 2.50% وسداد سريع 1.75% بباقة الأساطيل) — TRK-YE-2026-0991',
+          totalDebitCents: completedMarketplaceSettle.validation.totalDebitCents,
+          totalCreditCents: completedMarketplaceSettle.validation.totalCreditCents,
+          isBalanced: completedMarketplaceSettle.validation.isValid,
+          postedByName: 'Trucker OS Automated Clearing',
+          postedByRole: 'ADMIN',
+          postedAt: hoursAgo(26),
+          lines: completedMarketplaceSettle.lines,
+        },
+        {
+          id: 'je-seed-007',
+          entryNumber: 'JE-2026-1007',
+          referenceType: 'ESCROW_FUND',
+          referenceId: 'brk-hist-882',
+          descriptionEn: 'Escrow funding for Managed Brokerage corridor TRK-BRK-2026-0882 (Jeddah -> Aden)',
+          descriptionAr: 'تمويل ضمان مالي لشحنة الوساطة المدارة TRK-BRK-2026-0882 (جدة ← عدن)',
+          totalDebitCents: managedBrokerageEscrow.validation.totalDebitCents,
+          totalCreditCents: managedBrokerageEscrow.validation.totalCreditCents,
+          isBalanced: managedBrokerageEscrow.validation.isValid,
+          postedByName: 'Hadramout Cold-Chain Dispatch',
+          postedByRole: 'SHIPPER',
+          postedAt: hoursAgo(32),
+          lines: managedBrokerageEscrow.lines,
+        },
+        {
+          id: 'je-seed-008',
+          entryNumber: 'JE-2026-1008',
+          referenceType: 'ESCROW_SETTLEMENT',
+          referenceId: 'brk-hist-882',
+          descriptionEn: 'Managed Brokerage settlement (GL 4010 Gross $6,200 / GL 5010 Carrier Cost $5,301 — 14.50% Spread)',
+          descriptionAr: 'تسوية وساطة مدارة (إيراد 4010 بقيمة $6,200 وتكلفة 5010 بقيمة $5,301 — هامش 14.50%)',
+          totalDebitCents: managedBrokerageJournal.validation.totalDebitCents,
+          totalCreditCents: managedBrokerageJournal.validation.totalCreditCents,
+          isBalanced: managedBrokerageJournal.validation.isValid,
+          postedByName: 'Trucker OS Brokerage Desk',
+          postedByRole: 'ADMIN',
+          postedAt: hoursAgo(20),
+          lines: managedBrokerageJournal.lines,
+        },
+        {
+          id: 'je-seed-009',
+          entryNumber: 'JE-2026-1009',
+          referenceType: 'MANUAL_ADJUSTMENT',
+          referenceId: 'SUB-2026-1001',
+          descriptionEn: subAlSaeedJournal.descriptionEn,
+          descriptionAr: subAlSaeedJournal.descriptionAr,
+          totalDebitCents: subAlSaeedJournal.validation.totalDebitCents,
+          totalCreditCents: subAlSaeedJournal.validation.totalCreditCents,
+          isBalanced: subAlSaeedJournal.validation.isValid,
+          postedByName: 'Trucker OS SaaS Billing',
+          postedByRole: 'ADMIN',
+          postedAt: hoursAgo(48),
+          lines: subAlSaeedJournal.lines,
+        },
+        {
+          id: 'je-seed-010',
+          entryNumber: 'JE-2026-1010',
+          referenceType: 'MANUAL_ADJUSTMENT',
+          referenceId: 'SUB-2026-1003',
+          descriptionEn: subHadramoutJournal.descriptionEn,
+          descriptionAr: subHadramoutJournal.descriptionAr,
+          totalDebitCents: subHadramoutJournal.validation.totalDebitCents,
+          totalCreditCents: subHadramoutJournal.validation.totalCreditCents,
+          isBalanced: subHadramoutJournal.validation.isValid,
+          postedByName: 'Trucker OS SaaS Billing',
+          postedByRole: 'ADMIN',
+          postedAt: hoursAgo(36),
+          lines: subHadramoutJournal.lines,
+        },
+      ],
+      negotiations: [],
+      partnerLeads: [],
+      fxRates: { ...DEFAULT_FX_RATES },
+      fxUpdatedAt: new Date().toISOString(),
     };
   }
-  return globalForStore.__truckerMockStore;
+  return globalForStore.__truckerMockStoreV5!;
 }
 
-export function sanitizeUser(u: StoredUser) {
+export function sanitizeUser(u: StoredUser): UserSession {
   return {
     id: u.id,
     email: u.email,
@@ -179,8 +1287,40 @@ export function sanitizeUser(u: StoredUser) {
     full_name_ar: u.full_name_ar,
     full_name_en: u.full_name_en,
     role: u.role,
+    active_role: u.active_role,
+    available_roles: u.available_roles,
     avatar_url: u.avatar_url,
+    bio_en: u.bio_en,
+    bio_ar: u.bio_ar,
+    company_role_title: u.company_role_title,
+    tenant_id: u.tenant_id,
+    tenant_slug: u.tenant_slug,
+    tenant_name_en: u.tenant_name_en,
+    tenant_name_ar: u.tenant_name_ar,
+    tenant_type: u.tenant_type,
+    linked_organizations: u.linked_organizations,
     currency: u.currency,
+    payout_currency: u.payout_currency,
     locale: u.locale,
+    whatsapp_verified: u.whatsapp_verified,
+    two_factor_enabled: u.two_factor_enabled,
+    two_factor_method: u.two_factor_method,
+    notification_preferences: u.notification_preferences,
+    kyc_verified: u.kyc_verified,
+    onboarding_completed: u.onboarding_completed,
   };
+}
+
+export function resolveRedirectPathForRole(activeRole: ActivePortalRole): string {
+  switch (activeRole) {
+    case 'CARRIER':
+    case 'DRIVER':
+      return '/truck-portal';
+    case 'ADMIN':
+      return '/super-admin';
+    case 'SHIPPER':
+    case 'BROKER':
+    default:
+      return '/shipper-portal';
+  }
 }

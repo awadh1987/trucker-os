@@ -172,3 +172,45 @@ async def register_driver_and_truck(payload: DriverTruckRegisterRequest):
         }
     await engine.dispose()
     return response_obj
+
+
+class TruckAvailabilityUpdateRequest(BaseModel):
+    status: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+
+
+@router.post("/units/{truck_id}/update")
+async def update_truck_availability(truck_id: str, payload: TruckAvailabilityUpdateRequest):
+    engine, factory = _get_session_factory()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with factory() as db:
+        truck = None
+        try:
+            truck = await db.scalar(select(Truck).where(Truck.id == uuid.UUID(truck_id)))
+        except ValueError:
+            truck = await db.scalar(select(Truck).where(Truck.plate_number == truck_id.upper()))
+        if not truck:
+            await engine.dispose()
+            raise HTTPException(status_code=404, detail="Truck unit not found.")
+        if payload.status:
+            try:
+                truck.availability_status = TruckAvailabilityStatus(payload.status.upper())
+            except ValueError as exc:
+                await engine.dispose()
+                raise HTTPException(status_code=400, detail="Invalid truck availability status.") from exc
+        if payload.latitude is not None and payload.longitude is not None:
+            truck.current_latitude = Decimal(str(payload.latitude))
+            truck.current_longitude = Decimal(str(payload.longitude))
+            truck.last_gps_ping_at = datetime.now(timezone.utc)
+        await db.commit()
+        out = {
+            "id": str(truck.id),
+            "plate": truck.plate_number,
+            "status": truck.availability_status.value,
+            "latitude": float(truck.current_latitude) if truck.current_latitude else None,
+            "longitude": float(truck.current_longitude) if truck.current_longitude else None,
+        }
+    await engine.dispose()
+    return out

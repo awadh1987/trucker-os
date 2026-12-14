@@ -1,0 +1,17 @@
+{
+  "name": "@trucker-os/shared-contracts",
+  "version": "4.0.0",
+  "private": true,
+  "description": "Shared TypeScript domain models, bilingual i18n contracts, dynamic slug rules, and integer-cent US GAAP / multi-currency utilities for Trucker OS",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./domain": "./src/domain.ts",
+    "./currency": "./src/currency.ts",
+    "./i18n": "./src/i18n.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

@@ -1,77 +1,380 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, [data-theme="desert"], [data-theme="desert"] *));
 
 @layer base {
   :root,
   [data-theme="dark"] {
+    color-scheme: dark;
     --bg-app: #070b14;
+    --bg-canvas: #0a101f;
     --bg-surface: #0f172a;
     --bg-card: rgba(15, 23, 42, 0.78);
-    --bg-card-hover: rgba(30, 41, 59, 0.92);
+    --surface-card: rgba(15, 23, 42, 0.84);
+    --bg-card-hover: rgba(30, 41, 59, 0.90);
     --border-subtle: rgba(148, 163, 184, 0.16);
-    --border-glow: rgba(245, 158, 11, 0.55);
+    --border-glow: rgba(245, 158, 11, 0.50);
     --text-primary: #f8fafc;
     --text-secondary: #94a3b8;
+    --text-muted: #94a3b8;
     --accent: #f59e0b;
-    --accent-soft: rgba(245, 158, 11, 0.14);
-    --font-ltr: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-rtl: "IBM Plex Sans Arabic", "Plus Jakarta Sans", sans-serif;
-    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    --accent-soft: rgba(245, 158, 11, 0.15);
+
+    /* Soft UI Navigation, Sidebar, Drawer & Elevation Tokens */
+    --nav-glass-bg: rgba(7, 11, 20, 0.78);
+    --sidebar-bg: rgba(13, 20, 36, 0.74);
+    --drawer-bg: rgba(9, 14, 26, 0.94);
+    --row-hover: rgba(245, 158, 11, 0.08);
+    --soft-shadow: 0 10px 30px -14px rgba(2, 6, 23, 0.65), 0 1px 0 0 rgba(255, 255, 255, 0.04) inset;
+    --soft-shadow-hover: 0 16px 36px -14px rgba(2, 6, 23, 0.78), 0 0 0 1px rgba(245, 158, 11, 0.22);
+
+    /* Soft Translucent Scrollbar Tokens */
+    --scrollbar-thumb: rgba(148, 163, 184, 0.22);
+    --scrollbar-thumb-hover: rgba(245, 158, 11, 0.52);
+
+    /* Dark Translucent Glass Dropdown & Popover Tokens */
+    --glass-popover-bg: rgba(9, 14, 26, 0.92);
+    --glass-popover-header: rgba(12, 19, 36, 0.97);
+    --glass-popover-item-hover: rgba(245, 158, 11, 0.14);
+    --glass-popover-item-selected: rgba(245, 158, 11, 0.22);
+    --glass-popover-border: rgba(245, 158, 11, 0.26);
+    --glass-input-bg: rgba(15, 23, 42, 0.72);
+    --glass-shadow: 0 24px 52px -12px rgba(2, 6, 23, 0.86), 0 0 0 1px rgba(245, 158, 11, 0.12);
+    --native-option-bg: #0b1222;
+    --native-option-fg: #f8fafc;
+
+    --font-ltr: var(--font-jakarta), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-rtl: var(--font-arabic), "IBM Plex Sans Arabic", var(--font-jakarta), sans-serif;
+    --font-mono: var(--font-jetbrains), "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   }
 
   [data-theme="light"] {
-    --bg-app: #f1f5f9;
+    color-scheme: light;
+    --bg-app: #f4f7fb;
+    --bg-canvas: #eef2f7;
     --bg-surface: #ffffff;
-    --bg-card: rgba(255, 255, 255, 0.94);
+    --bg-card: rgba(255, 255, 255, 0.90);
+    --surface-card: rgba(255, 255, 255, 0.92);
     --bg-card-hover: #ffffff;
-    --border-subtle: rgba(15, 23, 42, 0.1);
-    --border-glow: rgba(217, 119, 6, 0.65);
+    --border-subtle: rgba(15, 23, 42, 0.10);
+    --border-glow: rgba(217, 119, 6, 0.52);
     --text-primary: #0f172a;
     --text-secondary: #475569;
+    --text-muted: #475569;
     --accent: #d97706;
-    --accent-soft: rgba(217, 119, 6, 0.1);
+    --accent-soft: rgba(217, 119, 6, 0.12);
+
+    /* Soft UI Navigation, Sidebar, Drawer & Elevation Tokens */
+    --nav-glass-bg: rgba(255, 255, 255, 0.82);
+    --sidebar-bg: rgba(255, 255, 255, 0.86);
+    --drawer-bg: rgba(255, 255, 255, 0.96);
+    --row-hover: rgba(217, 119, 6, 0.07);
+    --soft-shadow: 0 10px 28px -14px rgba(15, 23, 42, 0.10), 0 1px 0 0 rgba(255, 255, 255, 0.8) inset;
+    --soft-shadow-hover: 0 16px 34px -14px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(217, 119, 6, 0.25);
+
+    /* Soft Translucent Scrollbar Tokens */
+    --scrollbar-thumb: rgba(100, 116, 139, 0.26);
+    --scrollbar-thumb-hover: rgba(217, 119, 6, 0.56);
+
+    /* Sleek Frosted Dark Obsidian Glass Popovers */
+    --glass-popover-bg: rgba(15, 23, 42, 0.93);
+    --glass-popover-header: rgba(15, 23, 42, 0.98);
+    --glass-popover-item-hover: rgba(245, 158, 11, 0.18);
+    --glass-popover-item-selected: rgba(245, 158, 11, 0.28);
+    --glass-popover-border: rgba(245, 158, 11, 0.34);
+    --glass-input-bg: rgba(255, 255, 255, 0.88);
+    --glass-shadow: 0 22px 44px -12px rgba(15, 23, 42, 0.36);
+    --native-option-bg: #0f172a;
+    --native-option-fg: #f8fafc;
   }
 
   [data-theme="desert"] {
+    color-scheme: dark;
     --bg-app: #14100c;
+    --bg-canvas: #19130e;
     --bg-surface: #1f1913;
-    --bg-card: rgba(36, 28, 21, 0.85);
-    --bg-card-hover: rgba(52, 40, 29, 0.95);
+    --bg-card: rgba(34, 26, 19, 0.82);
+    --surface-card: rgba(34, 26, 19, 0.86);
+    --bg-card-hover: rgba(48, 37, 27, 0.92);
     --border-subtle: rgba(251, 191, 36, 0.18);
-    --border-glow: rgba(251, 191, 36, 0.7);
+    --border-glow: rgba(251, 191, 36, 0.62);
     --text-primary: #fef3c7;
     --text-secondary: #d6c3a5;
+    --text-muted: #d6c3a5;
     --accent: #fbbf24;
     --accent-soft: rgba(251, 191, 36, 0.16);
+
+    /* Soft UI Navigation, Sidebar, Drawer & Elevation Tokens */
+    --nav-glass-bg: rgba(20, 16, 12, 0.82);
+    --sidebar-bg: rgba(29, 22, 16, 0.80);
+    --drawer-bg: rgba(24, 18, 13, 0.95);
+    --row-hover: rgba(251, 191, 36, 0.09);
+    --soft-shadow: 0 12px 32px -14px rgba(8, 5, 2, 0.72), 0 1px 0 0 rgba(251, 191, 36, 0.06) inset;
+    --soft-shadow-hover: 0 18px 38px -14px rgba(8, 5, 2, 0.84), 0 0 0 1px rgba(251, 191, 36, 0.28);
+
+    /* Soft Translucent Scrollbar Tokens */
+    --scrollbar-thumb: rgba(251, 191, 36, 0.24);
+    --scrollbar-thumb-hover: rgba(251, 191, 36, 0.56);
+
+    /* Obsidian-Amber Translucent Glass Popover for Desert Theme */
+    --glass-popover-bg: rgba(22, 16, 11, 0.94);
+    --glass-popover-header: rgba(28, 20, 14, 0.98);
+    --glass-popover-item-hover: rgba(251, 191, 36, 0.16);
+    --glass-popover-item-selected: rgba(251, 191, 36, 0.25);
+    --glass-popover-border: rgba(251, 191, 36, 0.34);
+    --glass-input-bg: rgba(26, 20, 14, 0.80);
+    --glass-shadow: 0 24px 52px -12px rgba(10, 6, 3, 0.88), 0 0 0 1px rgba(251, 191, 36, 0.14);
+    --native-option-bg: #1c140e;
+    --native-option-fg: #fef3c7;
+  }
+
+  /* Global Low-Profile Soft UI Scrollbars (replaces harsh native browser scrolling beams) */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 9999px;
+    border: 1px solid transparent;
+    background-clip: content-box;
+    transition: background-color 0.2s ease;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
+
+  *::-webkit-scrollbar-corner {
+    background: transparent;
   }
 
   html {
     font-family: var(--font-ltr);
     background-color: var(--bg-app);
     color: var(--text-primary);
-    transition: background-color 0.25s ease, color 0.25s ease;
+    overflow-x: clip;
+    scroll-behavior: smooth;
+    scroll-padding-top: 5.5rem;
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+
+  body {
+    overflow-x: clip;
+    max-width: 100%;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   html[dir="rtl"] {
     font-family: var(--font-rtl);
   }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  /* Ensure any native <select> / <option> across forms never flashes stark white on Windows/Chrome */
+  select {
+    background-color: var(--glass-input-bg);
+    color: var(--text-primary);
+    color-scheme: dark;
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--native-option-bg);
+    color: var(--native-option-fg);
+  }
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Soft Scroll Container (prevents double scroll chaining & renders ultra-clean thin thumb) */
+.soft-scroll {
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.soft-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.soft-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.soft-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+.soft-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+/* Subtle horizontal scroll container for compact mobile strips & wide tables */
+.soft-scroll-x {
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.soft-scroll-x::-webkit-scrollbar {
+  height: 4px;
+}
+
+.soft-scroll-x::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.soft-scroll-x::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+/* Soft UI Elevated Navigation Glass */
+.soft-nav-glass {
+  background: var(--nav-glass-bg);
+  border-color: var(--border-subtle);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+}
+
+/* Soft UI Collapsible Side Navigation Panel */
+.soft-sidebar {
+  background: var(--sidebar-bg);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: var(--soft-shadow);
+}
+
+.soft-sidebar-floating {
+  background: var(--drawer-bg);
+  border: 1px solid var(--border-glow);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  box-shadow: var(--soft-shadow-hover), 0 24px 56px -16px rgba(2, 6, 23, 0.55);
+}
+
+/* Soft UI Slide-Over Drawer (Notifications, Mobile Nav, Portal Drawer) */
+.soft-drawer {
+  background: var(--drawer-bg);
+  border-color: var(--border-subtle);
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
+  box-shadow: 0 25px 60px -12px rgba(2, 6, 23, 0.72);
+}
+
+/* Soft Elevated Card Surface (also powers all Admin Consoles & Operational Queues) */
+.theme-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--soft-shadow);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+}
+
+.theme-card:hover {
+  border-color: rgba(245, 158, 11, 0.26);
 }
 
 .lightable-card {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   backdrop-filter: blur(14px);
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
-              border-color 0.22s ease,
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--soft-shadow);
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 0.2s ease,
               box-shadow 0.22s ease,
-              background-color 0.22s ease;
+              background-color 0.2s ease;
 }
 
 .lightable-card:hover {
   background: var(--bg-card-hover);
   border-color: var(--border-glow);
-  transform: translateY(-3px);
-  box-shadow: 0 14px 34px -10px rgba(245, 158, 11, 0.22),
-              0 0 0 1px rgba(245, 158, 11, 0.18);
+  transform: translateY(-2px);
+  box-shadow: var(--soft-shadow-hover);
+}
+
+/* Soft List / Table Row Hover Surface */
+.soft-row {
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.soft-row:hover {
+  background-color: var(--row-hover);
+}
+
+/* Soft Table Styling */
+.soft-table thead tr {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.soft-table tbody tr {
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color 0.16s ease;
+}
+
+.soft-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+.soft-table tbody tr:hover {
+  background-color: var(--row-hover);
+}
+
+/* Dark Translucent Glass Dropdown / Combobox Popover Surface */
+.glass-popover {
+  background: var(--glass-popover-bg);
+  border: 1px solid var(--glass-popover-border);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  box-shadow: var(--glass-shadow);
+  color: #f8fafc;
+}
+
+.glass-popover-header {
+  background: var(--glass-popover-header);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.glass-popover-item {
+  color: #f1f5f9;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.glass-popover-item:hover,
+.glass-popover-item[data-highlighted="true"] {
+  background: var(--glass-popover-item-hover);
+  color: #ffffff;
+}
+
+.glass-popover-item[data-selected="true"] {
+  background: var(--glass-popover-item-selected);
+  color: #ffffff;
 }
 
 .theme-surface {
@@ -84,14 +387,33 @@
 }
 
 .theme-input {
-  background-color: var(--bg-app);
+  background-color: var(--glass-input-bg);
   color: var(--text-primary);
   border: 1px solid var(--border-subtle);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
 .theme-input:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Transparent asset / emblem blending without opaque white edge artifacts */
+.transparent-asset {
+  background: transparent;
+}
+
+/* Signature 12-Cycle Radial Kinetic Loader Keyframes */
+@keyframes trucker-12cycle-pulse {
+  0%, 100% {
+    opacity: 1;
+    filter: drop-shadow(0 0 4px rgba(245, 158, 11, 0.7));
+  }
+  50% {
+    opacity: 0.22;
+    filter: none;
+  }
 }

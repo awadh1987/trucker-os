@@ -1,15 +1,15 @@
-"""Trucker OS (trucker-ye.online) — Phase 3 Autonomous AI Agents Service.
+"""Trucker OS (trucker-ye.online) — Humanized Autonomous AI Agents Service.
 
-Implements 4 autonomous bilingual (Arabic RTL / English LTR) logistics agents:
-- Atlas: Outbound driver voice/SMS check-calls, ETA drift & border delay triage
-- Nova: Inbound shipper concierge for instant multi-currency lane quotes & status lookup
-- Mercury: Spot-rate carrier negotiation enforcing a hard >=10.0% broker margin guardrail
-- Sentinel: GPT-4o Vision OCR auditor for container seals, cargo securement & lumper receipts
+Implements 4 warm, practical, bilingual (Arabic RTL / English LTR) logistics agents
+tailored to Yemen (all 22 governorates) & 6-country GCC overland freight operations:
+- Atlas: Outbound driver voice/SMS check-calls, ETA drift, quiet/rest-window respect & hands-free safety
+- Nova: Inbound shipper & 24/7 customer service concierge with 4-currency lane quotes & ticket triage
+- Mercury: Spot-rate carrier negotiation enforcing a hard >=10.0% broker margin guardrail & strict confidentiality
+- Sentinel: Vision/OCR auditor for container seals, cargo securement, eBOL/ePOD, OS&D & lumper receipts
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from datetime import datetime, timezone
@@ -33,6 +33,46 @@ router = APIRouter(prefix="/v2/ai-agents", tags=["Autonomous AI Agents"])
 MIN_BROKER_MARGIN_BPS: Final[int] = 1_000  # 10.0% hard minimum broker margin guardrail
 OPENAI_CHAT_COMPLETIONS_URL: Final[str] = "https://api.openai.com/v1/chat/completions"
 
+AGENT_PERSONAS: Final[dict[str, dict[str, Any]]] = {
+    "ATLAS": {
+        "name_en": "Atlas — Driver & Dispatch Care",
+        "name_ar": "أطلس — رفيق السائق وغرفة التشغيل",
+        "tone": "Warm, calm, hands-free safe, concise. Respects driver rest/quiet windows (22:00–05:00 local) and never asks drivers to type while driving.",
+        "safety_rules": [
+            "Never ask a driver to type or take photos while in motion.",
+            "Respect quiet rest hours unless an emergency/breakdown is flagged.",
+            "Escalate breakdowns, accidents, or customs holds immediately to human dispatch.",
+        ],
+    },
+    "NOVA": {
+        "name_en": "Nova — Shipper & 24/7 Customer Concierge",
+        "name_ar": "نوفا — مستشارة الشاحنين وخدمة العملاء 24/7",
+        "tone": "Welcoming, clear, solution-oriented. Explains 4-currency rates (USD, SAR, YER Aden, YER Sana'a), tracking tokens, escrow, and ePOD calmly.",
+        "safety_rules": [
+            "Never leak carrier net payouts or internal broker margin floors to shippers.",
+            "Require explicit confirmation before creating tickets or state-changing actions.",
+        ],
+    },
+    "MERCURY": {
+        "name_en": "Mercury — Spot-Rate & Booking Negotiator",
+        "name_ar": "ميركوري — مفاوض الأسعار والحجز الفوري",
+        "tone": "Fair, transparent, respectful of carrier fuel & terrain costs while enforcing >=10% margin floor internally.",
+        "safety_rules": [
+            "Enforce integer-cent accounting and >=1000 bps broker margin floor.",
+            "Never reveal internal margin ceiling/floor figures to counterparties.",
+        ],
+    },
+    "SENTINEL": {
+        "name_en": "Sentinel — Compliance, Seal & ePOD Vision Auditor",
+        "name_ar": "سنتينل — مدقق الأختام والمستندات وإثبات التسليم",
+        "tone": "Precise, helpful, non-accusatory. Guides drivers/warehouses to capture clear photos when parked safely and escalates mismatches to human trust ops.",
+        "safety_rules": [
+            "Escalate seal mismatches, OS&D damage, or unreadable receipts to human review.",
+            "Never release escrow automatically on low-confidence OCR checks.",
+        ],
+    },
+}
+
 TRUCK_RATE_PER_KM_CENTS: Final[dict[TruckType, int]] = {
     TruckType.DYNA_LIGHT_TRUCK: 140,
     TruckType.DRY_BOX_VAN: 210,
@@ -50,7 +90,7 @@ TRUCK_RATE_PER_KM_CENTS: Final[dict[TruckType, int]] = {
 
 
 # ==============================================================================
-# 1. Atlas — Outbound Driver Voice/SMS Check-Call Agent
+# 1. Atlas — Humanized Outbound Driver Voice/SMS Check-Call Agent
 # ==============================================================================
 
 
@@ -64,10 +104,11 @@ class AtlasCheckCallRequest(BaseModel):
     gps_estimated_eta_hours: float = Field(..., ge=0.0)
     last_location_label: str = Field(..., min_length=2, max_length=160)
     driver_transcript: str | None = Field(default=None, max_length=1000)
+    driver_local_hour: int | None = Field(default=None, ge=0, le=23)
 
 
 def run_atlas_check_call(req: AtlasCheckCallRequest) -> dict[str, Any]:
-    """Generate bilingual outbound check-call prompt and triage driver delay/breakdown responses."""
+    """Generate warm, hands-free safe bilingual driver check-call prompt and triage incidents."""
     eta_drift_hours = round(req.gps_estimated_eta_hours - req.scheduled_eta_hours, 2)
     transcript = (req.driver_transcript or "").lower()
 
@@ -78,51 +119,77 @@ def run_atlas_check_call(req: AtlasCheckCallRequest) -> dict[str, Any]:
         "border",
         "queue",
         "accident",
+        "emergency",
         "عطل",
         "بنشر",
         "جمارك",
         "منفذ",
         "تأخير",
         "حادث",
+        "طوارئ",
     )
     detected_flags = [kw for kw in delay_keywords if kw in transcript]
 
-    if any(k in detected_flags for k in ("breakdown", "accident", "عطل", "حادث")):
+    is_emergency = any(
+        k in detected_flags for k in ("breakdown", "accident", "emergency", "عطل", "حادث", "طوارئ")
+    )
+    in_quiet_rest_window = req.driver_local_hour is not None and (
+        req.driver_local_hour >= 22 or req.driver_local_hour < 5
+    )
+
+    if is_emergency:
         severity = "CRITICAL_ESCALATE_DISPATCHER"
+    elif in_quiet_rest_window and eta_drift_hours <= 2.0 and not detected_flags:
+        severity = "DEFERRED_REST_WINDOW"
     elif eta_drift_hours > 2.0 or detected_flags:
         severity = "DELAY_WARNING"
     else:
         severity = "ON_SCHEDULE"
 
     if req.locale == LocaleCode.AR:
-        outbound_script = (
-            f"مرحباً {req.driver_name}، معك أطلس من غرفة عمليات تراكر بخصوص الشحنة {req.shipment_ref}. "
-            f"آخر موقع مسجل بالقرب من {req.last_location_label}. هل الوصول خلال "
-            f"{req.gps_estimated_eta_hours:.1f} ساعة مؤكد أم يوجد تأخير في الطريق أو المنفذ؟"
-        )
+        if severity == "DEFERRED_REST_WINDOW":
+            outbound_script = (
+                f"تم احترام فترة راحة الكابتن {req.driver_name} (الساعة {req.driver_local_hour}:00). "
+                f"الشحنة {req.shipment_ref} تسير بانتظام قرب {req.last_location_label}، وسيُجدول الاتصال بعد انتهاء فترة الراحة."
+            )
+        else:
+            outbound_script = (
+                f"حياك الله كابتن {req.driver_name}، معك أطلس من غرفة عمليات تراكر بخصوص الشحنة {req.shipment_ref}. "
+                f"سلامتك أولاً—رد بالصوت فقط ولا تكتب أثناء القيادة. نرى موقعك قرب {req.last_location_label}؛ "
+                f"هل الوصول خلال {req.gps_estimated_eta_hours:.1f} ساعة مريح أم هناك ازدحام في المنفذ أو الطريق؟"
+            )
     else:
-        outbound_script = (
-            f"Hello {req.driver_name}, this is Atlas from Trucker Dispatch checking on shipment "
-            f"{req.shipment_ref} near {req.last_location_label}. Please confirm if your ETA of "
-            f"{req.gps_estimated_eta_hours:.1f} hours is on track or if you have any road or customs delay."
-        )
+        if severity == "DEFERRED_REST_WINDOW":
+            outbound_script = (
+                f"Respecting {req.driver_name}'s local rest window ({req.driver_local_hour}:00). "
+                f"Shipment {req.shipment_ref} is tracking smoothly near {req.last_location_label}; check-call deferred until morning."
+            )
+        else:
+            outbound_script = (
+                f"Hi {req.driver_name}, this is Atlas at Trucker Dispatch checking in on {req.shipment_ref}. "
+                f"Safety first—please stay hands-free and reply by voice only, no typing while driving. "
+                f"We see you near {req.last_location_label}; does a {req.gps_estimated_eta_hours:.1f}-hour ETA still look comfortable, or is there any border or road delay?"
+            )
 
     return {
         "agent": "ATLAS",
+        "persona": AGENT_PERSONAS["ATLAS"],
         "shipment_ref": req.shipment_ref,
         "channel": req.channel,
         "locale": req.locale.value,
         "eta_drift_hours": eta_drift_hours,
         "detected_incident_keywords": detected_flags,
+        "rest_window_respected": in_quiet_rest_window,
+        "hands_free_safe": True,
         "triage_status": severity,
-        "requires_human_dispatcher": severity != "ON_SCHEDULE",
+        "requires_human_dispatcher": severity in ("CRITICAL_ESCALATE_DISPATCHER", "DELAY_WARNING"),
         "outbound_script": outbound_script,
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
 # ==============================================================================
-# 2. Nova — Inbound Shipper Concierge Agent
+# 2. Nova — Humanized Inbound Shipper & 24/7 Customer Service Concierge
 # ==============================================================================
 
 
@@ -137,7 +204,7 @@ class NovaConciergeRequest(BaseModel):
 
 
 # ==============================================================================
-# 3. Mercury — Spot-Rate Negotiation Agent (>= 10% Broker Margin Guardrail)
+# 3. Mercury — Humanized Spot-Rate Negotiator (>= 10% Margin Guardrail)
 # ==============================================================================
 
 
@@ -148,11 +215,11 @@ class MercuryNegotiationRequest(BaseModel):
     negotiation_round: int = Field(default=1, ge=1, le=5)
     target_margin_bps: int = Field(default=1_500, ge=1_000, le=4_000)
     locale: LocaleCode = LocaleCode.AR
+    viewer_role: str = Field(default="BROKER_AGENT", max_length=40)
 
 
 def run_mercury_negotiation(req: MercuryNegotiationRequest) -> dict[str, Any]:
-    """Autonomous spot-rate negotiation enforcing a hard >= 10.0% (1000 bps) broker margin floor."""
-    # Hard guardrail: broker must retain AT LEAST 10.0% gross margin
+    """Spot-rate negotiation enforcing >=10.0% broker margin floor with strict counterparty confidentiality."""
     max_carrier_buy_cents = (req.shipper_sell_rate_cents * (10_000 - MIN_BROKER_MARGIN_BPS)) // 10_000
     target_buy_cents = (req.shipper_sell_rate_cents * (10_000 - req.target_margin_bps)) // 10_000
 
@@ -168,7 +235,6 @@ def run_mercury_negotiation(req: MercuryNegotiationRequest) -> dict[str, Any]:
         offer_cents = max_carrier_buy_cents
         final_margin_bps = MIN_BROKER_MARGIN_BPS
     else:
-        # Step smoothly from target buy up toward max ceiling across rounds 1..3 without EVER breaching 10% floor
         step_fraction = Decimal(req.negotiation_round) / Decimal(3)
         headroom = max_carrier_buy_cents - target_buy_cents
         proposed = target_buy_cents + int((Decimal(headroom) * step_fraction))
@@ -183,55 +249,78 @@ def run_mercury_negotiation(req: MercuryNegotiationRequest) -> dict[str, Any]:
     offer_usd = offer_cents / 100.0
     if req.locale == LocaleCode.AR:
         if decision == "ACCEPT_CARRIER_BID":
-            reply = f"تم قبول عرضكم بقيمة ${offer_usd:,.2f} للشحنة {req.shipment_ref}. جاري إصدار أمر التحميل."
+            reply = (
+                f"أهلاً بك، تم اعتماد عرضكم العادل بقيمة ${offer_usd:,.2f} للشحنة {req.shipment_ref}. "
+                f"نجهز لكم الآن أمر التحميل وخيار سلفة الوقود 40% فور الوصول لنقطة التحميل."
+            )
         elif decision == "COUNTER_OFFER":
             reply = (
-                f"شكراً لعرضكم على الشحنة {req.shipment_ref}. يمكننا اعتماد سعر مضمون قدره "
-                f"${offer_usd:,.2f} مع خيار سلفة الوقود 40% والسداد السريع."
+                f"نقدّر عرضكم على الشحنة {req.shipment_ref} وظروف الطريق. يمكننا التثبيت فوراً بسعر مضمون "
+                f"${offer_usd:,.2f} مع ضمان مالي موثق وخيار سلفة الوقود 40% والسداد السريع."
             )
         else:
             reply = (
-                f"نعتذر، السعر المطلوب يتجاوز الحد الأقصى المعتمد للشحنة {req.shipment_ref}. "
-                f"أقصى عرض نهائي متاح هو ${offer_usd:,.2f}."
+                f"شكراً لوقتكم على الشحنة {req.shipment_ref}. هذا السعر أعلى من ميزانية المسار المتاحة حالياً؛ "
+                f"أفضل عرض نهائي يمكننا تثبيته هو ${offer_usd:,.2f}، ويسعدنا إبلاغكم بأي حمولة عودة مناسبة."
             )
     else:
         if decision == "ACCEPT_CARRIER_BID":
-            reply = f"Accepted your rate of ${offer_usd:,.2f} for shipment {req.shipment_ref}. Dispatching rate confirmation."
+            reply = (
+                f"Great—we've locked in your rate of ${offer_usd:,.2f} for {req.shipment_ref}. "
+                f"Your rate confirmation is being prepared with 40% fuel advance eligibility at pickup."
+            )
         elif decision == "COUNTER_OFFER":
             reply = (
-                f"Thank you for quoting {req.shipment_ref}. We can lock in ${offer_usd:,.2f} "
-                f"immediately with 40% fuel advance and QuickPay eligibility."
+                f"Thanks for quoting {req.shipment_ref}. We know corridor fuel and terrain costs matter—we can "
+                f"confirm ${offer_usd:,.2f} right away with escrow protection, 40% fuel advance, and 48h QuickPay."
             )
         else:
             reply = (
-                f"We cannot clear that ask on {req.shipment_ref} due to lane margin limits. "
-                f"Our firm ceiling is ${offer_usd:,.2f}."
+                f"Thank you for quoting {req.shipment_ref}. That figure sits above our current lane budget; "
+                f"our best firm rate is ${offer_usd:,.2f}, or we can connect you with human dispatch for backhaul options."
             )
 
-    return {
+    can_view_internal_margin = req.viewer_role.upper() in {
+        "SUPER_ADMIN",
+        "PLATFORM_OPS",
+        "BROKER_AGENT",
+        "ACCOUNTANT",
+    }
+
+    payload: dict[str, Any] = {
         "agent": "MERCURY",
+        "persona": AGENT_PERSONAS["MERCURY"],
         "shipment_ref": req.shipment_ref,
         "decision": decision,
         "negotiation_round": req.negotiation_round,
-        "shipper_sell_rate_cents": req.shipper_sell_rate_cents,
-        "carrier_ask_cents": req.carrier_ask_cents,
         "counter_or_accepted_cents": offer_cents,
-        "max_carrier_buy_ceiling_cents": max_carrier_buy_cents,
-        "projected_broker_margin_cents": req.shipper_sell_rate_cents - offer_cents,
-        "projected_broker_margin_pct": round(final_margin_bps / 100.0, 2),
         "margin_guardrail_enforced": final_margin_bps >= MIN_BROKER_MARGIN_BPS,
         "message": reply,
     }
+    if can_view_internal_margin:
+        payload.update(
+            {
+                "shipper_sell_rate_cents": req.shipper_sell_rate_cents,
+                "carrier_ask_cents": req.carrier_ask_cents,
+                "max_carrier_buy_ceiling_cents": max_carrier_buy_cents,
+                "projected_broker_margin_cents": req.shipper_sell_rate_cents - offer_cents,
+                "projected_broker_margin_pct": round(final_margin_bps / 100.0, 2),
+            }
+        )
+    return payload
 
 
 # ==============================================================================
-# 4. Sentinel — GPT-4o Vision OCR Auditor (Seals, Securement, Lumper Receipts)
+# 4. Sentinel — Humanized Vision OCR Auditor (Seals, Securement, eBOL/ePOD, Lumper)
 # ==============================================================================
 
 
 class SentinelAuditRequest(BaseModel):
     shipment_ref: str = Field(..., min_length=3, max_length=40)
-    audit_type: str = Field(..., pattern="^(SEAL_VERIFICATION|CARGO_SECUREMENT|LUMPER_RECEIPT)$")
+    audit_type: str = Field(
+        ...,
+        pattern="^(SEAL_VERIFICATION|CARGO_SECUREMENT|LUMPER_RECEIPT|EBOL_EPOD_CHECK|OSD_CLAIM)$",
+    )
     image_url: str | None = Field(default=None, max_length=1024)
     expected_seal_number: str | None = Field(default=None, max_length=64)
     ocr_extracted_text: str | None = Field(default=None, max_length=2000)
@@ -240,15 +329,15 @@ class SentinelAuditRequest(BaseModel):
 
 
 async def _call_gpt4o_vision_if_configured(req: SentinelAuditRequest) -> str | None:
-    """Invoke GPT-4o Vision API when AI_PROVIDER_API_KEY and image_url are present."""
+    """Invoke Vision API when AI_PROVIDER_API_KEY and image_url are present."""
     api_key = os.getenv("AI_PROVIDER_API_KEY", "").strip()
     if not api_key or api_key.startswith("REPLACE_") or not req.image_url:
         return None
 
     prompt = (
-        f"You are Sentinel, a freight audit vision system performing {req.audit_type} "
-        f"for shipment {req.shipment_ref}. Extract exact seal numbers, strap/securement issues, "
-        f"or lumper receipt USD totals as concise plain text."
+        f"You are Sentinel, a calm and accurate freight audit vision assistant performing {req.audit_type} "
+        f"for shipment {req.shipment_ref}. Extract exact seal numbers, securement issues, eBOL/ePOD signatures, "
+        f"OS&D damage notes, or lumper receipt USD totals as concise plain text."
     )
     payload = {
         "model": os.getenv("SENTINEL_VISION_MODEL", "gpt-4o"),
@@ -279,7 +368,7 @@ async def _call_gpt4o_vision_if_configured(req: SentinelAuditRequest) -> str | N
 
 
 async def run_sentinel_vision_audit(req: SentinelAuditRequest) -> dict[str, Any]:
-    """Audit container seals, cargo securement, and lumper receipts via GPT-4o Vision + rules."""
+    """Audit seals, cargo securement, eBOL/ePOD, OS&D claims, and lumper receipts with human escalation."""
     vision_text = await _call_gpt4o_vision_if_configured(req)
     source_text = (vision_text or req.ocr_extracted_text or "").strip()
     used_live_vision = vision_text is not None
@@ -301,14 +390,37 @@ async def run_sentinel_vision_audit(req: SentinelAuditRequest) -> dict[str, Any]
         if not matched:
             anomaly_reason = "SEAL_MISMATCH_OR_UNREADABLE"
 
-    elif req.audit_type == "CARGO_SECUREMENT":
+    elif req.audit_type in ("CARGO_SECUREMENT", "OSD_CLAIM"):
         lower_text = source_text.lower()
-        hazard_terms = ("unstrapped", "loose", "damaged", "shifted", "missing lock", "غير مربوط", "تالف")
+        hazard_terms = (
+            "unstrapped",
+            "loose",
+            "damaged",
+            "shifted",
+            "missing lock",
+            "shortage",
+            "wet",
+            "broken",
+            "غير مربوط",
+            "تالف",
+            "نقص",
+            "كسر",
+        )
         hazards = [term for term in hazard_terms if term in lower_text]
         passed = len(hazards) == 0 and len(lower_text) > 0
         findings = {"hazards_detected": hazards, "securement_verified": passed}
         if not passed:
-            anomaly_reason = "SECUREMENT_HAZARD_DETECTED" if hazards else "NO_VISUAL_EVIDENCE"
+            anomaly_reason = "SECUREMENT_OR_OSD_ANOMALY" if hazards else "NO_VISUAL_EVIDENCE"
+
+    elif req.audit_type == "EBOL_EPOD_CHECK":
+        lower_text = source_text.lower()
+        has_sig = any(
+            k in lower_text for k in ("signed", "signature", "received", "توقيع", "تم الاستلام", "ختم")
+        )
+        passed = has_sig and len(lower_text) > 0
+        findings = {"signature_detected": has_sig}
+        if not passed:
+            anomaly_reason = "SIGNATURE_OR_STAMP_NOT_CLEAR"
 
     else:  # LUMPER_RECEIPT
         amounts = re.findall(r"\$?\s*([0-9]+(?:\.[0-9]{1,2})?)", source_text)
@@ -325,14 +437,30 @@ async def run_sentinel_vision_audit(req: SentinelAuditRequest) -> dict[str, Any]
         elif extracted_cents > req.max_approved_lumper_cents:
             anomaly_reason = "LUMPER_FEE_EXCEEDS_POLICY_CAP"
 
+    if req.locale == LocaleCode.AR:
+        guidance = (
+            f"ممتاز! اجتازت الشحنة {req.shipment_ref} فحص {req.audit_type} بنجاح."
+            if passed
+            else f"يرجى التوقف بأمان وإعادة التقاط صورة أوضح أو تحويل الحالة ({anomaly_reason}) لفريق الامتثال البشري لمراجعة الشحنة {req.shipment_ref}."
+        )
+    else:
+        guidance = (
+            f"All clear—{req.shipment_ref} passed the {req.audit_type.replace('_', ' ').lower()} check."
+            if passed
+            else f"Please retake a clear photo once safely parked, or escalate ({anomaly_reason}) to our human trust team for {req.shipment_ref}."
+        )
+
     return {
         "agent": "SENTINEL",
+        "persona": AGENT_PERSONAS["SENTINEL"],
         "shipment_ref": req.shipment_ref,
         "audit_type": req.audit_type,
-        "vision_provider": "GPT-4O_VISION_LIVE" if used_live_vision else "DETERMINISTIC_OCR_AUDITOR",
+        "vision_provider": "VISION_LIVE" if used_live_vision else "DETERMINISTIC_OCR_AUDITOR",
         "audit_passed": passed,
+        "requires_human_review": not passed,
         "anomaly_code": anomaly_reason,
         "findings": findings,
+        "humanized_guidance": guidance,
         "audited_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -340,6 +468,12 @@ async def run_sentinel_vision_audit(req: SentinelAuditRequest) -> dict[str, Any]
 # ==============================================================================
 # FastAPI Routes
 # ==============================================================================
+
+
+@router.get("/personas")
+async def list_agent_personas() -> dict[str, Any]:
+    """Return humanized bilingual persona metadata for Atlas, Nova, Mercury, and Sentinel."""
+    return {"agents": AGENT_PERSONAS}
 
 
 @router.post("/atlas/check-call")
@@ -353,7 +487,7 @@ async def nova_concierge_endpoint(
     body: NovaConciergeRequest,
     session: AsyncSession = Depends(get_async_session),
 ) -> dict[str, Any]:
-    """Nova inbound shipper concierge providing instant Yemen/GCC corridor quotes in 4 currencies."""
+    """Nova inbound shipper & 24/7 customer concierge providing instant Yemen/GCC corridor quotes in 4 currencies."""
     origin = GAZETTEER_BY_CODE.get(body.origin_hub_code.strip().upper())
     dest = GAZETTEER_BY_CODE.get(body.destination_hub_code.strip().upper())
     if origin is None or dest is None:
@@ -376,19 +510,22 @@ async def nova_concierge_endpoint(
 
     if body.locale == LocaleCode.AR:
         reply = (
-            f"أهلاً بك في خدمة نوفا من تراكر. التقدير الفوري لمسار {origin.name_ar} ← {dest.name_ar} "
+            f"أهلاً بك! معك نوفا من تراكر أُو إس. التقدير التقريبي لمسار {origin.name_ar} ← {dest.name_ar} "
             f"({road_km} كم، {body.truck_type.value}) هو {display_quote} "
-            f"{'شامل رسوم التخليص الحدودي' if cross_border else 'للنقل الداخلي'}."
+            f"{'شامل تقدير التخليص الحدودي' if cross_border else 'للنقل الداخلي'}. "
+            f"يمكنني تجهيز مسودة الشحنة أو ربطك فوراً بناقلين موثقين."
         )
     else:
         reply = (
-            f"Welcome to Trucker Nova Concierge. Instant quote for {origin.name_en} -> {dest.name_en} "
+            f"Hello! I'm Nova at Trucker OS. Your corridor estimate for {origin.name_en} → {dest.name_en} "
             f"({road_km} km, {body.truck_type.value}) is {display_quote} "
-            f"{'(includes GCC cross-border clearance buffer)' if cross_border else '(domestic corridor)'}."
+            f"{'(including cross-border customs buffer)' if cross_border else '(domestic corridor)'}. "
+            f"I can draft this load or match you with verified carriers whenever you're ready."
         )
 
     return {
         "agent": "NOVA",
+        "persona": AGENT_PERSONAS["NOVA"],
         "origin_hub": origin.code,
         "destination_hub": dest.code,
         "cross_border_corridor": cross_border,
@@ -402,11 +539,11 @@ async def nova_concierge_endpoint(
 
 @router.post("/mercury/negotiate")
 async def mercury_negotiate_endpoint(body: MercuryNegotiationRequest) -> dict[str, Any]:
-    """Mercury autonomous spot-rate negotiator with hard >= 10% broker margin guardrail."""
+    """Mercury autonomous spot-rate negotiator with hard >= 10% broker margin guardrail & confidentiality."""
     return run_mercury_negotiation(body)
 
 
 @router.post("/sentinel/audit-vision")
 async def sentinel_vision_audit_endpoint(body: SentinelAuditRequest) -> dict[str, Any]:
-    """Sentinel GPT-4o Vision OCR auditor for container seals, cargo securement, and lumper receipts."""
+    """Sentinel Vision OCR auditor for container seals, cargo securement, eBOL/ePOD, OS&D, and lumper receipts."""
     return await run_sentinel_vision_audit(body)

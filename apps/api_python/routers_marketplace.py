@@ -685,3 +685,72 @@ async def list_public_marketplace_shipments(
         "count": len(items),
         "shipments": items,
     }
+
+
+@router.get("/api/v2/hubs")
+async def list_yemen_gcc_hubs(
+    country: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return the unified 104-hub Yemen (all 22 governorates) & 6-country GCC geo-registry."""
+    from apps.api_python.geo_registry_yemen_gcc import MASTER_GEO_HUBS
+
+    q_lower = (q or "").strip().lower()
+    c_upper = (country or "").strip().upper()
+    cat_upper = (category or "").strip().upper()
+
+    results = []
+    for h in MASTER_GEO_HUBS:
+        if c_upper and c_upper != "ALL" and h.country_iso2 != c_upper:
+            continue
+        if cat_upper and cat_upper != "ALL" and h.hub_category != cat_upper:
+            continue
+        if q_lower:
+            hay = f"{h.hub_code} {h.slug} {h.name_en} {h.name_ar} {h.governorate_or_region_en} {h.governorate_or_region_ar}".lower()
+            if q_lower not in hay:
+                continue
+        results.append(
+            {
+                "hub_code": h.hub_code,
+                "slug": h.slug,
+                "name_en": h.name_en,
+                "name_ar": h.name_ar,
+                "country_iso2": h.country_iso2,
+                "governorate_or_region_en": h.governorate_or_region_en,
+                "governorate_or_region_ar": h.governorate_or_region_ar,
+                "hub_category": h.hub_category,
+                "tier": h.tier,
+                "local_currency_zone": h.local_currency_zone,
+                "latitude": h.latitude,
+                "longitude": h.longitude,
+                "customs_clearance_available": h.customs_clearance_available,
+                "customs_dwell_hours": h.customs_dwell_hours,
+                "terrain_profile": h.terrain_profile,
+                "is_sea_air_feeder": h.is_sea_air_feeder,
+            }
+        )
+    return {"total": len(results), "master_total": len(MASTER_GEO_HUBS), "hubs": results}
+
+
+class CorridorEstimatePayload(BaseModel):
+    origin_hub_code: str = Field(default="YE-ADE")
+    destination_hub_code: str = Field(default="YE-SAH")
+    truck_type: str = Field(default="FLATBED_12M")
+    weight_tons: float = Field(default=20.0, ge=1.0, le=60.0)
+    urgency: str = Field(default="STANDARD")
+
+
+@router.post("/api/v2/marketplace/estimate")
+async def estimate_corridor_rate_v2(payload: CorridorEstimatePayload) -> dict[str, Any]:
+    """Deterministic integer USD-cent corridor freight estimator mirroring shared-contracts."""
+    from apps.api_python.geo_registry_yemen_gcc import estimate_corridor_cents_python
+
+    return estimate_corridor_cents_python(
+        origin_code=payload.origin_hub_code,
+        destination_code=payload.destination_hub_code,
+        equipment_type=payload.truck_type,
+        weight_tons=payload.weight_tons,
+        urgency=payload.urgency,
+    )
+

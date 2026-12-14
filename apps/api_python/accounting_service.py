@@ -49,15 +49,20 @@ from apps.api_python.models import (
 GL_OPERATING_CASH: Final[str] = "1000"
 GL_ESCROW_TRUST_CASH: Final[str] = "1010"
 GL_ACCOUNTS_RECEIVABLE: Final[str] = "1100"
-GL_FUEL_ADVANCES_RECEIVABLE: Final[str] = "1200"
+GL_FUEL_ADVANCES_RECEIVABLE: Final[str] = "1150"
 GL_CARRIER_PAYABLES: Final[str] = "2000"
 GL_SHIPPER_ESCROW_LIABILITY: Final[str] = "2100"
-GL_FREIGHT_COMMISSION_REVENUE: Final[str] = "4000"
-GL_QUICKPAY_FEE_REVENUE: Final[str] = "4010"
+GL_MANAGED_BROKERAGE_REVENUE: Final[str] = "4010"
+GL_FREIGHT_COMMISSION_REVENUE: Final[str] = "4020"
 GL_TRUCK_RENTAL_REVENUE: Final[str] = "4020"
+GL_QUICKPAY_FEE_REVENUE: Final[str] = "4030"
+GL_SAAS_SUBSCRIPTION_REVENUE: Final[str] = "4040"
+GL_CARRIER_LINEHAUL_COST: Final[str] = "5010"
 
-DEFAULT_COMMISSION_BPS: Final[int] = int(os.getenv("DEFAULT_PLATFORM_COMMISSION_BPS", "500"))
+DEFAULT_COMMISSION_BPS: Final[int] = int(os.getenv("DEFAULT_PLATFORM_COMMISSION_BPS", "350"))
 QUICKPAY_DISCOUNT_BPS: Final[int] = int(os.getenv("QUICKPAY_DISCOUNT_BPS", "250"))
+BROKERAGE_MARGIN_FLOOR_BPS: Final[int] = int(os.getenv("BROKERAGE_MARGIN_FLOOR_BPS", "1000"))
+BROKERAGE_MARGIN_TARGET_BPS: Final[int] = int(os.getenv("BROKERAGE_MARGIN_TARGET_BPS", "1450"))
 FUEL_ADVANCE_MAX_BPS: Final[int] = int(os.getenv("FUEL_ADVANCE_MAX_BPS", "4000"))
 
 
@@ -248,6 +253,98 @@ def calculate_escrow_split(
         sum_check_cents=sum_check_cents,
         is_exact_conservation=sum_check_cents == gross_amount_cents,
     )
+
+
+class TierFeePerks(BaseModel):
+    """Per-operation fee discounts unlocked by an active subscription tier (integer bps)."""
+
+    tier_code: str = "STARTER_FREE"
+    tier_name_en: str = "Starter / Free Marketplace"
+    tier_name_ar: str = "الباقة الأساسية / السوق المجاني"
+    marketplace_fee_discount_bps: int = Field(default=0, ge=0, le=2000)
+    quickpay_fee_discount_bps: int = Field(default=0, ge=0, le=500)
+
+
+class GlobalPricingGuardrails(BaseModel):
+    """Global Super Admin pricing & margin guardrails in deterministic integer bps."""
+
+    marketplace_commission_bps: int = Field(default=DEFAULT_COMMISSION_BPS, ge=50, le=2500)
+    quickpay_fee_bps: int = Field(default=QUICKPAY_DISCOUNT_BPS, ge=50, le=1000)
+    managed_brokerage_margin_floor_bps: int = Field(default=BROKERAGE_MARGIN_FLOOR_BPS, ge=500, le=3000)
+    managed_brokerage_margin_target_bps: int = Field(default=BROKERAGE_MARGIN_TARGET_BPS, ge=500, le=3500)
+    max_fuel_advance_pct: int = Field(default=40, ge=10, le=40)
+
+
+class ResolvedFeeSchedule(BaseModel):
+    """Python mirror of TypeScript resolveEffectiveFeeSchedule."""
+
+    tier_code: str
+    tier_name_en: str
+    tier_name_ar: str
+    base_marketplace_bps: int
+    marketplace_discount_bps: int
+    effective_marketplace_bps: int
+    base_quickpay_bps: int
+    quickpay_discount_bps: int
+    effective_quickpay_bps: int
+    brokerage_margin_floor_bps: int
+    brokerage_margin_target_bps: int
+    max_fuel_advance_pct: int
+    is_discounted: bool
+
+
+def resolve_effective_fee_schedule(
+    guardrails: GlobalPricingGuardrails | None = None,
+    tier_perks: TierFeePerks | None = None,
+) -> ResolvedFeeSchedule:
+    """Resolve effective per-operation fees combining Super Admin guardrails + active tier discounts."""
+    g = guardrails or GlobalPricingGuardrails()
+    p = tier_perks or TierFeePerks()
+
+    effective_mkt = max(50, g.marketplace_commission_bps - p.marketplace_fee_discount_bps)
+    mkt_discount = max(0, g.marketplace_commission_bps - effective_mkt)
+
+    effective_qp = max(50, g.quickpay_fee_bps - p.quickpay_fee_discount_bps)
+    qp_discount = max(0, g.quickpay_fee_bps - effective_qp)
+
+    return ResolvedFeeSchedule(
+        tier_code=p.tier_code,
+        tier_name_en=p.tier_name_en,
+        tier_name_ar=p.tier_name_ar,
+        base_marketplace_bps=g.marketplace_commission_bps,
+        marketplace_discount_bps=mkt_discount,
+        effective_marketplace_bps=effective_mkt,
+        base_quickpay_bps=g.quickpay_fee_bps,
+        quickpay_discount_bps=qp_discount,
+        effective_quickpay_bps=effective_qp,
+        brokerage_margin_floor_bps=g.managed_brokerage_margin_floor_bps,
+        brokerage_margin_target_bps=max(
+            g.managed_brokerage_margin_floor_bps, g.managed_brokerage_margin_target_bps
+        ),
+        max_fuel_advance_pct=min(40, max(10, g.max_fuel_advance_pct)),
+        is_discounted=(mkt_discount > 0 or qp_discount > 0),
+    )
+
+
+def calculate_managed_brokerage_spread(
+    shipper_gross_cents: int,
+    carrier_buy_rate_cents: int,
+    margin_floor_bps: int = BROKERAGE_MARGIN_FLOOR_BPS,
+) -> dict[str, int | bool]:
+    """Validate Stream 3 managed brokerage spread (GL 4010 gross - GL 5010 carrier buy-rate)."""
+    if shipper_gross_cents <= 0 or carrier_buy_rate_cents <= 0:
+        raise AccountingError("Managed brokerage amounts must be strictly positive integer cents.")
+    if carrier_buy_rate_cents >= shipper_gross_cents:
+        raise AccountingError("Carrier buy-rate must be strictly less than shipper gross linehaul.")
+    spread_cents = shipper_gross_cents - carrier_buy_rate_cents
+    spread_bps = round((spread_cents * 10_000) / shipper_gross_cents)
+    return {
+        "shipper_gross_cents": shipper_gross_cents,
+        "carrier_buy_rate_cents": carrier_buy_rate_cents,
+        "net_spread_cents": spread_cents,
+        "spread_bps": spread_bps,
+        "meets_margin_floor": spread_bps >= margin_floor_bps,
+    }
 
 
 def _generate_doc_number(prefix: str) -> str:

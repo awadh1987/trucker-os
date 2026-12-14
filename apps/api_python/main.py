@@ -69,6 +69,7 @@ from apps.api_python.routers_marketplace import router as marketplace_router
 from apps.api_python.routers_search_engine import router as search_engine_router
 from apps.api_python.routers_telemetry import router as telemetry_router
 from apps.api_python.routers_wms import router as wms_router
+from apps.api_python.communications_router import router as communications_router
 
 
 # ==============================================================================
@@ -309,6 +310,7 @@ app.include_router(search_engine_router)
 app.include_router(telemetry_router)
 app.include_router(wms_router)
 app.include_router(ai_agents_router)
+app.include_router(communications_router)
 
 
 def get_redis() -> aioredis.Redis:
@@ -672,3 +674,6 @@ app.include_router(shipments_live_router)
 
 from apps.api_python.auth_profile_router import router as auth_profile_router
 app.include_router(auth_profile_router)
+
+from apps.api_python.admin_rbac_router import router as admin_rbac_router
+app.include_router(admin_rbac_router)

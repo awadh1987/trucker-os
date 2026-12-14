@@ -1,9 +1,31 @@
 import type { Metadata } from 'next';
+import { IBM_Plex_Sans_Arabic, JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
 import { TruckerProvider } from '../context/TruckerContext';
 
+const plusJakartaSans = Plus_Jakarta_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700', '800'],
+  variable: '--font-jakarta',
+  display: 'swap',
+});
+
+const ibmPlexArabic = IBM_Plex_Sans_Arabic({
+  subsets: ['arabic', 'latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-arabic',
+  display: 'swap',
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-jetbrains',
+  display: 'swap',
+});
+
 export const metadata: Metadata = {
-  metadataBase: new URL('https://trucker-ye.online'),
+  metadataBase: new URL(process.env.APP_URL || 'https://trucker-ye.online'),
   title: {
     default: 'Trucker OS | تراكر أُو إس — منصة الشحن والنقل لليمن والخليج',
     template: '%s | Trucker OS',
@@ -11,6 +33,15 @@ export const metadata: Metadata = {
   description:
     'منصة الشحن والنقل الذكية لليمن والخليج (صنعاء، عدن، الحديدة، تعز، الوديعة، الرياض، جدة). تتبع حي للشاحنات، ضمان مالي، وتسوية بـ 4 عملات.',
   applicationName: 'Trucker OS',
+  alternates: {
+    canonical: 'https://trucker-ye.online',
+    languages: {
+      'ar-YE': 'https://trucker-ye.online/?lang=ar',
+      ar: 'https://trucker-ye.online/?lang=ar',
+      en: 'https://trucker-ye.online/?lang=en',
+      'x-default': 'https://trucker-ye.online',
+    },
+  },
   openGraph: {
     type: 'website',
     siteName: 'Trucker OS | تراكر أُو إس',
@@ -28,10 +59,34 @@ export const metadata: Metadata = {
   },
 };
 
+const WEB_APP_JSON_LD = {
+  '@context': 'https://schema.org',
+  '@type': 'WebApplication',
+  name: 'Trucker OS',
+  alternateName: 'تراكر أُو إس',
+  url: 'https://trucker-ye.online',
+  applicationCategory: 'BusinessApplication',
+  operatingSystem: 'All',
+  inLanguage: ['ar', 'en'],
+  areaServed: ['YE', 'SA', 'AE', 'OM', 'KW', 'QA', 'BH'],
+  description:
+    'Bilingual Arabic/English freight marketplace, TMS, WMS, and US GAAP multi-currency settlement platform for Yemen and GCC corridors.',
+};
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="ar" dir="rtl" data-theme="dark">
+    <html
+      lang="ar"
+      dir="rtl"
+      data-theme="dark"
+      className={`${plusJakartaSans.variable} ${ibmPlexArabic.variable} ${jetbrainsMono.variable}`}
+      suppressHydrationWarning
+    >
       <body>
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(WEB_APP_JSON_LD) }}
+        />
         <TruckerProvider>{children}</TruckerProvider>
       </body>
     </html>

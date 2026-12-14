@@ -1,0 +1,383 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCheck,
+  ExternalLink,
+  Mail,
+  MessageCircle,
+  Radio,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import type {
+  LocaleCode,
+  PlatformNotificationRecord,
+  UserSession,
+} from '@trucker-os/shared-contracts';
+
+interface NotificationInboxBellProps {
+  locale: LocaleCode;
+  user: UserSession | null;
+  t: (en: string, ar: string) => string;
+}
+
+function formatShortTime(iso: string, locale: LocaleCode): string {
+  try {
+    return new Date(iso).toLocaleString(locale === 'ar' ? 'ar-YE' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function NotificationInboxBell({ locale, user, t }: NotificationInboxBellProps) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState<'ALL' | 'UNREAD' | 'HIGH'>('ALL');
+  const [notifications, setNotifications] = useState<PlatformNotificationRecord[]>([]);
+  const [readerKey, setReaderKey] = useState<string>(user?.id || 'guest');
+  const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [loading, setLoading] = useState<boolean>(false);
+
+  const authHeaders = useCallback((): HeadersInit => {
+    const token =
+      typeof window !== 'undefined' ? window.localStorage.getItem('trucker_access_token') : null;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'TruckerOS',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }, []);
+
+  const fetchNotifications = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/v2/notifications', {
+        credentials: 'include',
+        headers: authHeaders(),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        notifications: PlatformNotificationRecord[];
+        unreadCount: number;
+        readerKey: string;
+      };
+      setNotifications(data.notifications || []);
+      setUnreadCount(data.unreadCount || 0);
+      setReaderKey(data.readerKey || user?.id || 'guest');
+    } catch {
+      // Non-blocking
+    } finally {
+      setLoading(false);
+    }
+  }, [authHeaders, user?.id]);
+
+  useEffect(() => {
+    void fetchNotifications();
+  }, [fetchNotifications, user?.id, user?.active_role]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  // Live SSE real-time push for instant Bell updates across tabs/portals
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/v2/notifications/stream');
+
+    es.addEventListener('notification:created', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as {
+          notification?: PlatformNotificationRecord;
+        };
+        const incoming = parsed.notification;
+        if (!incoming) return;
+        setNotifications((prev) => {
+          if (prev.some((n) => n.id === incoming.id)) return prev;
+          return [incoming, ...prev].slice(0, 60);
+        });
+        setUnreadCount((c) => c + 1);
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
+    es.addEventListener('notification:read-all', () => {
+      void fetchNotifications();
+    });
+
+    return () => es.close();
+  }, [fetchNotifications]);
+
+  const markOneRead = async (id: string) => {
+    setNotifications((prev) =>
+      prev.map((n) =>
+        n.id === id && !n.readByUserIds.includes(readerKey)
+          ? { ...n, readByUserIds: [...n.readByUserIds, readerKey] }
+          : n
+      )
+    );
+    setUnreadCount((prev) => Math.max(0, prev - 1));
+    await fetch('/api/v2/notifications/read', {
+      method: 'POST',
+      credentials: 'include',
+      headers: authHeaders(),
+      body: JSON.stringify({ notification_id: id }),
+    }).catch(() => {});
+  };
+
+  const markAllRead = async () => {
+    setNotifications((prev) =>
+      prev.map((n) =>
+        n.readByUserIds.includes(readerKey)
+          ? n
+          : { ...n, readByUserIds: [...n.readByUserIds, readerKey] }
+      )
+    );
+    setUnreadCount(0);
+    await fetch('/api/v2/notifications/read-all', {
+      method: 'POST',
+      credentials: 'include',
+      headers: authHeaders(),
+      body: JSON.stringify({}),
+    }).catch(() => {});
+  };
+
+  const filteredItems = useMemo(() => {
+    return notifications.filter((n) => {
+      const isUnread = !n.readByUserIds.includes(readerKey);
+      if (filter === 'UNREAD') return isUnread;
+      if (filter === 'HIGH') return n.priority === 'HIGH' || n.priority === 'CRITICAL';
+      return true;
+    });
+  }, [notifications, filter, readerKey]);
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          setOpen(true);
+          void fetchNotifications();
+        }}
+        aria-label={t('Open Notifications Inbox', 'فتح صندوق الإشعارات')}
+        className="relative p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--glass-input-bg)] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer hover:border-amber-500/60 transition-colors"
+      >
+        <Bell className="w-4 h-4 text-amber-500 shrink-0" />
+        {unreadCount > 0 && (
+          <span className="absolute -top-1 -end-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white font-mono tabular-nums text-[10px] font-extrabold inline-flex items-center justify-center shadow-sm">
+            {unreadCount > 99 ? '99+' : unreadCount}
+          </span>
+        )}
+      </button>
+
+      {/* Soft UI Slide-Over Notification Inbox Drawer */}
+      {open && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('Notifications Inbox', 'صندوق الإشعارات')}
+          className="fixed inset-0 z-[85] flex justify-end bg-slate-950/60 backdrop-blur-xs"
+          onClick={() => setOpen(false)}
+        >
+          <div
+            className="w-full max-w-md h-full soft-drawer border-s border-[var(--border-subtle)] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Drawer Header */}
+            <div className="px-4 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+              <div>
+                <div className="flex items-center gap-2 font-extrabold text-sm">
+                  <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                    <Bell className="w-3.5 h-3.5 text-amber-500" />
+                  </div>
+                  <span>{t('Notification Center', 'مركز الإشعارات')}</span>
+                </div>
+                <div className="text-[11px] theme-muted font-mono tabular-nums mt-1">
+                  {unreadCount} {t('unread', 'غير مقروء')} · {t('In-App · WhatsApp · Email', 'داخل المنصة · واتساب · بريد')}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {unreadCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void markAllRead()}
+                    className="px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:border-amber-500/60 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <CheckCheck className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>{t('Read all', 'قراءة الكل')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  aria-label={t('Close notifications', 'إغلاق الإشعارات')}
+                  className="p-1.5 rounded-xl hover:bg-amber-500/15 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Filter Bar */}
+            <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: 'ALL', en: 'All', ar: 'الكل' },
+                    { id: 'UNREAD', en: 'Unread', ar: 'غير مقروء' },
+                    { id: 'HIGH', en: 'Priority', ar: 'أولوية قصوى' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilter(tab.id)}
+                    className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer transition-colors ${
+                      filter === tab.id
+                        ? 'bg-amber-500 text-slate-950 shadow-xs'
+                        : 'border border-[var(--border-subtle)] theme-muted hover:text-[var(--text-primary)] hover:border-amber-500/40'
+                    }`}
+                  >
+                    {locale === 'ar' ? tab.ar : tab.en}
+                  </button>
+                ))}
+              </div>
+              <span className="font-mono text-[11px] theme-muted tabular-nums">
+                {filteredItems.length}
+              </span>
+            </div>
+
+            {/* Single Soft-Scroll Notification List */}
+            <div className="soft-scroll flex-1 overflow-y-auto p-3 space-y-2">
+              {loading && notifications.length === 0 ? (
+                <div className="space-y-2.5 p-1">
+                  {[1, 2, 3].map((idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl border border-[var(--border-subtle)] p-4 space-y-2 animate-pulse"
+                    >
+                      <div className="h-3.5 w-2/3 rounded bg-slate-500/20" />
+                      <div className="h-3 w-full rounded bg-slate-500/15" />
+                      <div className="h-2.5 w-1/3 rounded bg-slate-500/10" />
+                    </div>
+                  ))}
+                </div>
+              ) : filteredItems.length === 0 ? (
+                <div className="py-12 px-6 text-center space-y-2">
+                  <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center">
+                    <Bell className="w-5 h-5 text-amber-500" />
+                  </div>
+                  <div className="text-sm font-bold">
+                    {t('All caught up', 'لا توجد إشعارات جديدة')}
+                  </div>
+                  <p className="text-xs theme-muted leading-relaxed">
+                    {t(
+                      'Geofence arrivals, bids, ePOD uploads, chat messages, and settlements appear here live.',
+                      'تظهر هنا تنبيهات السياج الجغرافي والعروض وإثباتات التسليم والمحادثات والتسويات فوراً.'
+                    )}
+                  </p>
+                </div>
+              ) : (
+                filteredItems.map((item) => {
+                  const isUnread = !item.readByUserIds.includes(readerKey);
+                  const isCritical = item.priority === 'CRITICAL';
+                  const isHigh = item.priority === 'HIGH';
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`soft-row rounded-xl border p-3.5 space-y-2 transition-all ${
+                        isUnread
+                          ? 'border-amber-500/30 bg-amber-500/7'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-card)]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          {isCritical ? (
+                            <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                          ) : isHigh ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                          ) : (
+                            <Radio className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold leading-snug">
+                              {locale === 'ar' ? item.titleAr : item.titleEn}
+                            </div>
+                            <p className="text-xs theme-muted mt-0.5 leading-relaxed">
+                              {locale === 'ar' ? item.bodyAr : item.bodyEn}
+                            </p>
+                          </div>
+                        </div>
+                        {isUnread && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-amber-500 shrink-0 mt-1.5"
+                            title={t('Unread', 'غير مقروء')}
+                          />
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]/60 text-[11px] theme-muted">
+                        <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                          <span>{formatShortTime(item.createdAt, locale)}</span>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-1">
+                            {item.channelsDispatched.includes('WHATSAPP') && (
+                              <MessageCircle className="w-3 h-3 text-emerald-500" />
+                            )}
+                            {item.channelsDispatched.includes('EMAIL') && (
+                              <Mail className="w-3 h-3 text-sky-400" />
+                            )}
+                            <span>{item.channelsDispatched.join(' · ')}</span>
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2.5">
+                          {isUnread && (
+                            <button
+                              type="button"
+                              onClick={() => void markOneRead(item.id)}
+                              className="text-amber-500 hover:underline font-semibold cursor-pointer"
+                            >
+                              {t('Mark read', 'تمت القراءة')}
+                            </button>
+                          )}
+                          <Link
+                            href={item.deepLink || '/'}
+                            onClick={() => {
+                              if (isUnread) void markOneRead(item.id);
+                              setOpen(false);
+                            }}
+                            className="text-[var(--text-primary)] hover:text-amber-500 font-bold inline-flex items-center gap-1 transition-colors"
+                          >
+                            <span>{t('Open', 'فتح')}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </Link>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

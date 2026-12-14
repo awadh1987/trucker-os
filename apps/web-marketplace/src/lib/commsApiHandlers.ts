@@ -1,0 +1,723 @@
+import crypto from 'crypto';
+import { NextRequest, NextResponse } from 'next/server';
+import type {
+  ChatAttachmentCategory,
+  EmailTemplateType,
+  LocaleCode,
+  NotificationCategory,
+  NotificationChannel,
+  NotificationPriority,
+  OperationAttachmentRecord,
+  OperationChatMessage,
+  OperationType,
+} from '@trucker-os/shared-contracts';
+import { getRequestUser } from './adminRbac';
+import { getStore } from './mockStore';
+import { findShipmentByAnyIdentifier } from './operationsEngine';
+import {
+  appendOperationMessage,
+  dispatchPlatformNotification,
+  filterNotificationsForUser,
+  getCommsBus,
+  getCommsStore,
+  isValidChatCategory,
+  readValidatedChatAttachment,
+  saveValidatedChatAttachment,
+  sendOperationalEmail,
+  sendOperationalWhatsApp,
+  verifyWhatsAppWebhookSignature,
+} from './commsEngine';
+
+const VALID_OP_TYPES: OperationType[] = [
+  'SHIPMENT',
+  'RENTAL',
+  'WAREHOUSE_DISPATCH',
+  'MARKETPLACE_NEGOTIATION',
+  'TENANT_SUPPORT',
+];
+
+function parseOperationType(raw: string): OperationType {
+  const upper = raw.toUpperCase() as OperationType;
+  return VALID_OP_TYPES.includes(upper) ? upper : 'SHIPMENT';
+}
+
+function buildAttachmentsVaultForOperation(operationId: string): OperationAttachmentRecord[] {
+  const comms = getCommsStore();
+  const chatAttachments = comms.attachments.filter((a) => a.operationId === operationId);
+
+  // Merge Phase 4 eBOL/ePOD shipment documents seamlessly into the unified Operation Vault
+  const store = getStore();
+  const shipment = findShipmentByAnyIdentifier(operationId);
+  const shipmentDocs: OperationAttachmentRecord[] = shipment
+    ? store.documents
+        .filter((d) => d.shipmentId === shipment.id)
+        .map((d) => ({
+          id: `vault-${d.id}`,
+          operationId,
+          operationType: 'SHIPMENT',
+          category: (d.category === 'EBOL' || d.category === 'EPOD' ? d.category : 'CARGO_PHOTO') as ChatAttachmentCategory,
+          originalFileName: d.fileName,
+          storedFileName: d.fileName,
+          fileUrl: d.fileUrl,
+          mimeType: (d.mimeType === 'application/pdf' ||
+          d.mimeType === 'image/jpeg' ||
+          d.mimeType === 'image/webp'
+            ? d.mimeType
+            : 'image/png') as OperationAttachmentRecord['mimeType'],
+          sizeBytes: 0,
+          captureSource: 'FILE_UPLOAD',
+          uploadedByName: d.uploadedByName,
+          uploadedByRole: d.uploadedByRole,
+          uploadedAt: d.uploadedAt,
+          notes: d.notes || (d.signerName ? `Signed by ${d.signerName}` : undefined),
+        }))
+    : [];
+
+  return [...chatAttachments, ...shipmentDocs];
+}
+
+// ============================================================================
+// GET Handlers: Media Serving, Chat Threads, Live SSE Streams, Notifications, Outbox
+// ============================================================================
+
+export async function handleCommsGet(req: NextRequest, path: string[]): Promise<NextResponse> {
+  // 1. Safe path-confined chat attachment download/preview (PDF / JPEG / PNG / WebP)
+  if (path[0] === 'media' && path[1] === 'chat' && path[2]) {
+    const file = readValidatedChatAttachment(path[2]);
+    if (!file.ok) {
+      return NextResponse.json({ detail: 'Attachment not found.' }, { status: 404 });
+    }
+    const downloadFlag = req.nextUrl.searchParams.get('download') === '1';
+    const safeName = path[2].replace(/[^a-zA-Z0-9._-]/g, '_');
+    return new NextResponse(new Uint8Array(file.buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': file.mimeType,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': `${downloadFlag ? 'attachment' : 'inline'}; filename="${safeName}"`,
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
+  }
+
+  // 2. Meta WhatsApp Cloud API Webhook Verification Challenge (GET)
+  if (path[0] === 'communications' && path[1] === 'whatsapp' && path[2] === 'webhook') {
+    const mode = req.nextUrl.searchParams.get('hub.mode');
+    const token = req.nextUrl.searchParams.get('hub.verify_token');
+    const challenge = req.nextUrl.searchParams.get('hub.challenge') || '';
+    const expectedToken =
+      process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim() || 'trucker-ye-webhook-verify';
+    if (mode === 'subscribe' && token === expectedToken) {
+      return new NextResponse(challenge, {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+    return NextResponse.json({ detail: 'Webhook verification token mismatch.' }, { status: 403 });
+  }
+
+  // 3. Per-Operation Chat Thread + Unified Attachments Vault
+  if (path[0] === 'communications' && path[1] === 'threads' && path[2]) {
+    const operationId = decodeURIComponent(path[2]);
+    const comms = getCommsStore();
+    const messages = comms.messages.filter((m) => m.operationId === operationId);
+    const attachments = buildAttachmentsVaultForOperation(operationId);
+    return NextResponse.json({
+      operationId,
+      messages,
+      attachments,
+      totalMessages: messages.length,
+      totalAttachments: attachments.length,
+    });
+  }
+
+  // 4. Real-Time SSE Stream for a Per-Operation Chat Thread
+  if (path[0] === 'communications' && path[1] === 'stream') {
+    const operationId = req.nextUrl.searchParams.get('operation_id') || '';
+    if (!operationId) {
+      return NextResponse.json({ detail: 'operation_id query param is required.' }, { status: 400 });
+    }
+    const bus = getCommsBus();
+    const eventKey = `chat:${operationId}`;
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream({
+      start(controller) {
+        const sendEvent = (eventName: string, payload: unknown) => {
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+            );
+          } catch {
+            // Stream already closed
+          }
+        };
+
+        sendEvent('connected', { operationId, timestamp: new Date().toISOString() });
+
+        const onChatEvent = (payload: { type: string; [k: string]: unknown }) => {
+          sendEvent(payload.type, payload);
+        };
+        bus.on(eventKey, onChatEvent);
+
+        const keepAlive = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: keepalive ${Date.now()}\n\n`));
+          } catch {
+            clearInterval(keepAlive);
+          }
+        }, 20_000);
+
+        req.signal.addEventListener('abort', () => {
+          clearInterval(keepAlive);
+          bus.off(eventKey, onChatEvent);
+          try {
+            controller.close();
+          } catch {}
+        });
+      },
+    });
+
+    return new NextResponse(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      },
+    });
+  }
+
+  // 5. WhatsApp & Email Outbox Log (for admins & operations verification)
+  if (path[0] === 'communications' && path[1] === 'outbox') {
+    const operationId = req.nextUrl.searchParams.get('operation_id') || '';
+    const comms = getCommsStore();
+    const items = operationId
+      ? comms.outbox.filter((o) => o.operationId === operationId)
+      : comms.outbox.slice(0, 50);
+    return NextResponse.json({ outbox: items, total: items.length });
+  }
+
+  // 6. Notification Engine — List Notifications & Unread Count
+  if (path[0] === 'notifications' && !path[1]) {
+    const user = getRequestUser(req);
+    const readerKey = user?.id || 'guest';
+    const items = filterNotificationsForUser({
+      userId: user?.id,
+      tenantSlug: user?.tenant_slug,
+      role: user?.role,
+      activeRole: user?.active_role,
+    });
+    const unreadCount = items.filter((n) => !n.readByUserIds.includes(readerKey)).length;
+    const highPriorityUnreadCount = items.filter(
+      (n) =>
+        !n.readByUserIds.includes(readerKey) &&
+        (n.priority === 'HIGH' || n.priority === 'CRITICAL')
+    ).length;
+
+    return NextResponse.json({
+      notifications: items.slice(0, 60),
+      unreadCount,
+      highPriorityUnreadCount,
+      readerKey,
+    });
+  }
+
+  // 7. Real-Time SSE Stream for Notification Bell & Inbox Drawer
+  if (path[0] === 'notifications' && path[1] === 'stream') {
+    const bus = getCommsBus();
+    const encoder = new TextEncoder();
+
+    const stream = new ReadableStream({
+      start(controller) {
+        const sendEvent = (eventName: string, payload: unknown) => {
+          try {
+            controller.enqueue(
+              encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+            );
+          } catch {}
+        };
+
+        sendEvent('connected', { timestamp: new Date().toISOString() });
+
+        const onNotification = (payload: { type: string; [k: string]: unknown }) => {
+          sendEvent(payload.type, payload);
+        };
+        bus.on('notifications', onNotification);
+
+        const keepAlive = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: keepalive ${Date.now()}\n\n`));
+          } catch {
+            clearInterval(keepAlive);
+          }
+        }, 20_000);
+
+        req.signal.addEventListener('abort', () => {
+          clearInterval(keepAlive);
+          bus.off('notifications', onNotification);
+          try {
+            controller.close();
+          } catch {}
+        });
+      },
+    });
+
+    return new NextResponse(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      },
+    });
+  }
+
+  return NextResponse.json({ detail: 'Communications endpoint not found.' }, { status: 404 });
+}
+
+// ============================================================================
+// POST Multipart / Raw-Body Handlers (Before Generic JSON Parse in route.ts)
+// ============================================================================
+
+export async function handleCommsSpecialPost(
+  req: NextRequest,
+  path: string[]
+): Promise<NextResponse | null> {
+  // 1. WhatsApp Inbound Webhook (requires raw body for exact HMAC-SHA256 verification!)
+  if (path[0] === 'communications' && path[1] === 'whatsapp' && path[2] === 'webhook') {
+    const rawBody = await req.text();
+    const sigCheck = verifyWhatsAppWebhookSignature(
+      rawBody,
+      req.headers.get('x-hub-signature-256')
+    );
+    if (!sigCheck.ok) {
+      return NextResponse.json({ detail: sigCheck.detail }, { status: 401 });
+    }
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      return NextResponse.json({ detail: 'Invalid webhook JSON payload.' }, { status: 400 });
+    }
+
+    // Parse Meta Cloud API entry format OR direct/Twilio-style webhook payload
+    let fromPhone = String(payload.from || payload.From || '+967777000000').replace(/^whatsapp:/, '');
+    let senderName = String(payload.sender_name || payload.ProfileName || 'WhatsApp Partner');
+    let textBody = String(payload.body || payload.Body || payload.text || '').trim();
+    let explicitOpId = String(payload.operation_id || '').trim();
+
+    if (Array.isArray(payload.entry)) {
+      const firstEntry = payload.entry[0] as Record<string, unknown> | undefined;
+      const changes = Array.isArray(firstEntry?.changes)
+        ? (firstEntry.changes[0] as Record<string, unknown> | undefined)
+        : undefined;
+      const value = changes?.value as Record<string, unknown> | undefined;
+      const contacts = Array.isArray(value?.contacts)
+        ? (value.contacts[0] as Record<string, unknown> | undefined)
+        : undefined;
+      const messages = Array.isArray(value?.messages)
+        ? (value.messages[0] as Record<string, unknown> | undefined)
+        : undefined;
+      if (messages) {
+        fromPhone = String(messages.from || fromPhone);
+        const textObj = messages.text as Record<string, unknown> | undefined;
+        textBody = String(textObj?.body || textBody).trim();
+      }
+      if (contacts) {
+        const prof = contacts.profile as Record<string, unknown> | undefined;
+        senderName = String(prof?.name || senderName);
+      }
+    }
+
+    if (!textBody) {
+      return NextResponse.json({ ok: true, ignored: true, verification_mode: sigCheck.mode });
+    }
+
+    // Resolve target operation from explicit ID or shipment ref pattern (e.g. TRK-2026-101)
+    const refMatch = textBody.match(/TRK-\d{4}-\d+/i);
+    const matchedShipment =
+      (explicitOpId ? findShipmentByAnyIdentifier(explicitOpId) : undefined) ||
+      (refMatch ? findShipmentByAnyIdentifier(refMatch[0]) : undefined) ||
+      getStore().shipments[0];
+
+    const targetOpId = explicitOpId || matchedShipment?.id || 'shp-101';
+    const targetRef = matchedShipment?.ref || targetOpId.toUpperCase();
+
+    const comms = getCommsStore();
+    comms.outbox.unshift({
+      id: `wain-${crypto.randomUUID().slice(0, 8)}`,
+      channel: 'WHATSAPP',
+      direction: 'INBOUND',
+      provider: sigCheck.mode === 'HMAC_VERIFIED' ? 'META_CLOUD_API' : 'SANDBOX_OUTBOX',
+      status: 'RECEIVED',
+      destination: fromPhone,
+      operationId: targetOpId,
+      bodyPreviewEn: textBody,
+      bodyPreviewAr: textBody,
+      createdAt: new Date().toISOString(),
+    });
+
+    const ingested = appendOperationMessage({
+      operationId: targetOpId,
+      operationType: 'SHIPMENT',
+      operationRef: targetRef,
+      senderName: `${senderName} (${fromPhone})`,
+      senderRole: 'WHATSAPP_PARTNER',
+      channelOrigin: 'WHATSAPP_INBOUND',
+      body: textBody,
+    });
+
+    dispatchPlatformNotification({
+      recipientRoleScope: 'ALL',
+      category: 'CHAT_MESSAGE',
+      priority: 'HIGH',
+      titleEn: `Inbound WhatsApp Message on ${targetRef}`,
+      titleAr: `رسالة واتساب واردة على العملية ${targetRef}`,
+      bodyEn: `${senderName}: ${textBody.slice(0, 140)}`,
+      bodyAr: `${senderName}: ${textBody.slice(0, 140)}`,
+      deepLink: matchedShipment ? `/shipments/${matchedShipment.id}` : '/shipper-portal',
+      operationId: targetOpId,
+      channels: ['IN_APP'],
+    });
+
+    return NextResponse.json(
+      {
+        ok: true,
+        verification_mode: sigCheck.mode,
+        operation_id: targetOpId,
+        message: ingested,
+      },
+      { status: 201 }
+    );
+  }
+
+  // 2. Multipart Chat Message + PDF / Photo / Live Camera Capture Upload
+  if (
+    path[0] === 'communications' &&
+    path[1] === 'threads' &&
+    path[2] &&
+    path[3] === 'messages' &&
+    (req.headers.get('content-type') || '').includes('multipart/form-data')
+  ) {
+    const operationId = decodeURIComponent(path[2]);
+    const user = getRequestUser(req);
+    try {
+      const formData = await req.formData();
+      const bodyText = String(formData.get('body') || '').trim();
+      const operationType = parseOperationType(String(formData.get('operation_type') || 'SHIPMENT'));
+      const operationRef = String(formData.get('operation_ref') || operationId.toUpperCase()).trim();
+      const rawCategory = String(formData.get('category') || 'CARGO_PHOTO').toUpperCase();
+      const category: ChatAttachmentCategory = isValidChatCategory(rawCategory)
+        ? rawCategory
+        : 'CARGO_PHOTO';
+      const rawSource = String(formData.get('capture_source') || 'FILE_UPLOAD').toUpperCase();
+      const captureSource: OperationAttachmentRecord['captureSource'] =
+        rawSource === 'MOBILE_CAMERA' || rawSource === 'LIVE_VIEWFINDER'
+          ? rawSource
+          : 'FILE_UPLOAD';
+      const notes = String(formData.get('notes') || '').trim() || undefined;
+
+      const fileEntries = formData.getAll('file').filter((f) => typeof f !== 'string') as File[];
+      if (!bodyText && fileEntries.length === 0) {
+        return NextResponse.json(
+          { detail: 'Please enter a message or attach a PDF/photo/camera capture.' },
+          { status: 400 }
+        );
+      }
+
+      const senderName = user ? user.full_name_en : String(formData.get('sender_name') || 'Operations Guest');
+      const senderRole = user ? user.role : 'GUEST';
+
+      const savedAttachments: OperationAttachmentRecord[] = [];
+      for (const file of fileEntries.slice(0, 4)) {
+        const buf = Buffer.from(await file.arrayBuffer());
+        const saved = saveValidatedChatAttachment({
+          buffer: buf,
+          declaredMime: file.type || '',
+          originalName: file.name || 'capture.jpg',
+        });
+        if (!saved.ok) {
+          return NextResponse.json({ detail: saved.detail }, { status: 400 });
+        }
+        savedAttachments.push({
+          id: `att-${crypto.randomUUID().slice(0, 8)}`,
+          operationId,
+          operationType,
+          category: saved.mimeType === 'application/pdf' && category === 'CARGO_PHOTO' ? 'GENERAL_PDF' : category,
+          originalFileName: saved.originalFileName,
+          storedFileName: saved.storedFileName,
+          fileUrl: saved.fileUrl,
+          mimeType: saved.mimeType,
+          sizeBytes: saved.sizeBytes,
+          captureSource,
+          uploadedByName: senderName,
+          uploadedByRole: senderRole,
+          uploadedAt: new Date().toISOString(),
+          notes,
+        });
+      }
+
+      const msg = appendOperationMessage({
+        operationId,
+        operationType,
+        operationRef,
+        senderUserId: user?.id,
+        senderName,
+        senderRole,
+        senderTenantSlug: user?.tenant_slug,
+        channelOrigin: 'IN_APP',
+        body:
+          bodyText ||
+          (savedAttachments[0]?.mimeType === 'application/pdf'
+            ? `Uploaded PDF document (${savedAttachments[0].originalFileName})`
+            : `Captured & uploaded operation photo (${savedAttachments[0]?.originalFileName})`),
+        attachments: savedAttachments,
+      });
+
+      const shipment = findShipmentByAnyIdentifier(operationId);
+      const deepLink = shipment ? `/shipments/${shipment.id}` : '/shipper-portal';
+
+      dispatchPlatformNotification({
+        recipientRoleScope: 'ALL',
+        category: savedAttachments.length > 0 ? 'CHAT_ATTACHMENT' : 'CHAT_MESSAGE',
+        priority: savedAttachments.length > 0 ? 'HIGH' : 'NORMAL',
+        titleEn:
+          savedAttachments.length > 0
+            ? `New ${savedAttachments[0].category.replace('_', ' ')} Uploaded — ${operationRef}`
+            : `New Operation Message — ${operationRef}`,
+        titleAr:
+          savedAttachments.length > 0
+            ? `تم رفع مستند/صورة جديدة — ${operationRef}`
+            : `رسالة جديدة على العملية — ${operationRef}`,
+        bodyEn: `${senderName}: ${msg.body.slice(0, 140)}`,
+        bodyAr: `${senderName}: ${msg.body.slice(0, 140)}`,
+        deepLink,
+        operationId,
+        channels: ['IN_APP'],
+      });
+
+      return NextResponse.json(
+        {
+          message: msg,
+          attachments: buildAttachmentsVaultForOperation(operationId),
+        },
+        { status: 201 }
+      );
+    } catch {
+      return NextResponse.json(
+        { detail: 'Failed to process attachment upload.' },
+        { status: 400 }
+      );
+    }
+  }
+
+  return null;
+}
+
+// ============================================================================
+// POST JSON Handlers: Chat Messages, Read Receipts, WhatsApp, Email, Notifications
+// ============================================================================
+
+export async function handleCommsJsonPost(
+  req: NextRequest,
+  path: string[],
+  body: Record<string, unknown>
+): Promise<NextResponse> {
+  const user = getRequestUser(req);
+
+  // 1. JSON Text / Structured-Chip Chat Message
+  if (path[0] === 'communications' && path[1] === 'threads' && path[2] && path[3] === 'messages') {
+    const operationId = decodeURIComponent(path[2]);
+    const textBody = String(body.body || '').trim();
+    if (!textBody) {
+      return NextResponse.json({ detail: 'Message body is required.' }, { status: 400 });
+    }
+    const operationType = parseOperationType(String(body.operation_type || 'SHIPMENT'));
+    const operationRef = String(body.operation_ref || operationId.toUpperCase()).trim();
+    const senderName = user ? user.full_name_en : String(body.sender_name || 'Operations Guest');
+    const senderRole = user ? user.role : 'GUEST';
+
+    const chipRaw = body.structured_chip as OperationChatMessage['structuredChip'] | undefined;
+    const msg = appendOperationMessage({
+      operationId,
+      operationType,
+      operationRef,
+      senderUserId: user?.id,
+      senderName,
+      senderRole,
+      senderTenantSlug: user?.tenant_slug,
+      channelOrigin: 'IN_APP',
+      body: textBody,
+      structuredChip: chipRaw,
+    });
+
+    const shipment = findShipmentByAnyIdentifier(operationId);
+    dispatchPlatformNotification({
+      recipientRoleScope: 'ALL',
+      category: 'CHAT_MESSAGE',
+      priority: chipRaw?.kind === 'DETENTION_ALERT' ? 'HIGH' : 'NORMAL',
+      titleEn: `New Message on ${operationRef}`,
+      titleAr: `رسالة جديدة على العملية ${operationRef}`,
+      bodyEn: `${senderName}: ${textBody.slice(0, 140)}`,
+      bodyAr: `${senderName}: ${textBody.slice(0, 140)}`,
+      deepLink: shipment ? `/shipments/${shipment.id}` : '/shipper-portal',
+      operationId,
+      channels: ['IN_APP'],
+    });
+
+    return NextResponse.json({ message: msg }, { status: 201 });
+  }
+
+  // 2. Mark Thread Messages Read
+  if (path[0] === 'communications' && path[1] === 'threads' && path[2] && path[3] === 'read') {
+    const operationId = decodeURIComponent(path[2]);
+    const readerKey = user?.id || 'guest';
+    const comms = getCommsStore();
+    let updated = 0;
+    for (const m of comms.messages) {
+      if (m.operationId === operationId && !m.readByUserIds.includes(readerKey)) {
+        m.readByUserIds.push(readerKey);
+        m.deliveryState = 'READ';
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      getCommsBus().emit(`chat:${operationId}`, {
+        type: 'chat:read',
+        operationId,
+        readerKey,
+        updatedCount: updated,
+      });
+    }
+    return NextResponse.json({ ok: true, updatedCount: updated });
+  }
+
+  // 3. Outbound WhatsApp Operational Dispatch
+  if (path[0] === 'communications' && path[1] === 'whatsapp' && path[2] === 'send') {
+    const phone = String(body.phone || '').trim();
+    const bodyEn = String(body.body_en || body.message || '').trim();
+    const bodyAr = String(body.body_ar || bodyEn).trim();
+    if (!phone || !bodyEn) {
+      return NextResponse.json({ detail: 'Recipient WhatsApp phone and message are required.' }, { status: 400 });
+    }
+    const operationId = body.operation_id ? String(body.operation_id) : undefined;
+    const locale: LocaleCode = body.locale === 'en' ? 'en' : 'ar';
+
+    const dispatch = await sendOperationalWhatsApp({
+      phone,
+      bodyEn,
+      bodyAr,
+      locale,
+      operationId,
+      templateType: String(body.template_type || 'OPERATION_UPDATE'),
+    });
+
+    if (operationId && body.mirror_to_thread !== false) {
+      appendOperationMessage({
+        operationId,
+        operationType: parseOperationType(String(body.operation_type || 'SHIPMENT')),
+        operationRef: String(body.operation_ref || operationId.toUpperCase()),
+        senderUserId: user?.id,
+        senderName: user ? user.full_name_en : 'WhatsApp Dispatcher',
+        senderRole: user ? user.role : 'DISPATCHER',
+        channelOrigin: 'SYSTEM',
+        body: `WhatsApp dispatched to ${phone} (${dispatch.provider}): ${bodyEn}`,
+      });
+    }
+
+    return NextResponse.json({ dispatch }, { status: 201 });
+  }
+
+  // 4. Transactional & Operational Bilingual Email Dispatch
+  if (path[0] === 'communications' && path[1] === 'email' && path[2] === 'send') {
+    const to = String(body.to || '').trim();
+    const subjectEn = String(body.subject_en || '').trim();
+    const bodyEn = String(body.body_en || '').trim();
+    if (!to.includes('@') || !subjectEn || !bodyEn) {
+      return NextResponse.json({ detail: 'Valid recipient email, subject, and body are required.' }, { status: 400 });
+    }
+    const templateType = (String(body.template_type || 'MILESTONE_GEOFENCE_EPOD').toUpperCase() as EmailTemplateType);
+    const dispatch = await sendOperationalEmail({
+      to,
+      templateType,
+      subjectEn,
+      subjectAr: String(body.subject_ar || subjectEn).trim(),
+      bodyEn,
+      bodyAr: String(body.body_ar || bodyEn).trim(),
+      actionUrl: body.action_url ? String(body.action_url) : undefined,
+      operationId: body.operation_id ? String(body.operation_id) : undefined,
+    });
+    return NextResponse.json({ dispatch }, { status: 201 });
+  }
+
+  // 5. Notification Engine — Dispatch
+  if (path[0] === 'notifications' && path[1] === 'dispatch') {
+    const titleEn = String(body.title_en || '').trim();
+    const bodyEn = String(body.body_en || '').trim();
+    if (!titleEn || !bodyEn) {
+      return NextResponse.json({ detail: 'title_en and body_en are required.' }, { status: 400 });
+    }
+    const channels = Array.isArray(body.channels)
+      ? (body.channels as NotificationChannel[])
+      : (['IN_APP'] as NotificationChannel[]);
+
+    const notification = dispatchPlatformNotification({
+      recipientUserId: body.recipient_user_id ? String(body.recipient_user_id) : undefined,
+      recipientTenantSlug: body.recipient_tenant_slug ? String(body.recipient_tenant_slug) : undefined,
+      recipientRoleScope: (body.recipient_role_scope as 'ALL' | 'SHIPPER' | 'CARRIER' | 'ADMIN' | 'SUPER_ADMIN') || 'ALL',
+      category: (String(body.category || 'SHIPMENT_MILESTONE').toUpperCase() as NotificationCategory),
+      priority: (String(body.priority || 'NORMAL').toUpperCase() as NotificationPriority),
+      titleEn,
+      titleAr: String(body.title_ar || titleEn),
+      bodyEn,
+      bodyAr: String(body.body_ar || bodyEn),
+      deepLink: String(body.deep_link || '/'),
+      operationId: body.operation_id ? String(body.operation_id) : undefined,
+      channels,
+      whatsappPhone: body.whatsapp_phone ? String(body.whatsapp_phone) : undefined,
+      emailTo: body.email_to ? String(body.email_to) : undefined,
+    });
+
+    return NextResponse.json({ notification }, { status: 201 });
+  }
+
+  // 6. Notification Engine — Mark One Read
+  if (path[0] === 'notifications' && path[1] === 'read') {
+    const id = String(body.notification_id || body.id || '').trim();
+    const readerKey = user?.id || 'guest';
+    const comms = getCommsStore();
+    const target = comms.notifications.find((n) => n.id === id);
+    if (!target) {
+      return NextResponse.json({ detail: 'Notification not found.' }, { status: 404 });
+    }
+    if (!target.readByUserIds.includes(readerKey)) {
+      target.readByUserIds.push(readerKey);
+    }
+    getCommsBus().emit('notifications', { type: 'notification:updated', id: target.id, readerKey });
+    return NextResponse.json({ ok: true, notification: target });
+  }
+
+  // 7. Notification Engine — Mark All Read
+  if (path[0] === 'notifications' && path[1] === 'read-all') {
+    const readerKey = user?.id || 'guest';
+    const visible = filterNotificationsForUser({
+      userId: user?.id,
+      tenantSlug: user?.tenant_slug,
+      role: user?.role,
+      activeRole: user?.active_role,
+    });
+    let marked = 0;
+    for (const n of visible) {
+      if (!n.readByUserIds.includes(readerKey)) {
+        n.readByUserIds.push(readerKey);
+        marked += 1;
+      }
+    }
+    getCommsBus().emit('notifications', { type: 'notification:read-all', readerKey, marked });
+    return NextResponse.json({ ok: true, markedCount: marked });
+  }
+
+  return NextResponse.json({ detail: 'Communications endpoint not found.' }, { status: 404 });
+}
