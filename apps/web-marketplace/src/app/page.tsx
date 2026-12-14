@@ -18,6 +18,7 @@ import { useTrucker } from '../context/TruckerContext';
 import { MediaFrame } from '../components/MediaFrame';
 import { CorridorRateEstimator } from '../components/CorridorRateEstimator';
 import { SubscriptionPricingShowcase } from '../components/SubscriptionPricingShowcase';
+import { AppDownloadSection } from '../components/AppDownloadSection';
 
 const MEDIA_SHOWCASE = [
   {
@@ -556,6 +557,9 @@ export default function HomePage() {
 
       {/* 6B. Live-Synced 4-Currency Subscription Plans */}
       <SubscriptionPricingShowcase />
+
+      {/* 6C. Official Android APK & Windows Desktop Downloads */}
+      <AppDownloadSection />
 
       {/* 7. Bottom Compliance & Conversion Bar */}
       <section className="lightable-card rounded-3xl p-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">

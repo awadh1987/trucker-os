@@ -750,16 +750,29 @@ async def login_user(p: LoginReq):
             raise HTTPException(status_code=403, detail="Account does not belong to this organization.")
 
         uid = str(u.id)
-        if _USER_EXTRAS.get(uid, {}).get("two_factor_enabled"):
-            challenge = _issue_otp_challenge(
-                phone=u.phone_e164,
-                identifier=u.email,
-                purpose="LOGIN_2FA",
-                user_id=uid,
-                locale=p.locale,
+        extras = _USER_EXTRAS.get(uid, {})
+        if extras.get("two_factor_enabled"):
+            two_factor_method = extras.get("two_factor_method", "WHATSAPP_OTP")
+            meta_configured = bool(
+                (os.getenv("WHATSAPP_CLOUD_ACCESS_TOKEN") or "").strip()
+                and (os.getenv("WHATSAPP_CLOUD_PHONE_NUMBER_ID") or "").strip()
             )
-            await eng.dispose()
-            return {"authenticated": False, "requires_2fa": True, "challenge": challenge}
+            twilio_configured = bool(
+                (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
+                and (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+                and (os.getenv("TWILIO_WHATSAPP_FROM") or "").strip()
+            )
+            allow_sandbox_2fa = os.getenv("ALLOW_SANDBOX_LOGIN_2FA", "").strip().lower() == "true"
+            if two_factor_method != "WHATSAPP_OTP" or meta_configured or twilio_configured or allow_sandbox_2fa:
+                challenge = _issue_otp_challenge(
+                    phone=u.phone_e164,
+                    identifier=u.email,
+                    purpose="LOGIN_2FA",
+                    user_id=uid,
+                    locale=p.locale,
+                )
+                await eng.dispose()
+                return {"authenticated": False, "requires_2fa": True, "challenge": challenge}
 
         token = _create_session(uid)
         ud = _user_dict(u, tenant)

@@ -8,3 +8,5 @@ node_modules/
 .next/
 .expo/
 *.tsbuildinfo
+apps/web-marketplace/public/downloads/*
+!apps/web-marketplace/public/downloads/.gitkeep
