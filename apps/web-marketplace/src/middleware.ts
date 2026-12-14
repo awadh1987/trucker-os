@@ -34,9 +34,20 @@ export function middleware(req: NextRequest) {
 
   const rewritePath = computeSubdomainRewritePath(hostContext, pathname);
 
-  const response = rewritePath
-    ? NextResponse.rewrite(new URL(`${rewritePath}${req.nextUrl.search}`, req.url))
-    : NextResponse.next();
+  let response: NextResponse;
+  if (rewritePath) {
+    const rewriteUrl = req.nextUrl.clone();
+    rewriteUrl.pathname = rewritePath;
+    if (
+      rewriteUrl.protocol === 'https:' &&
+      (rewriteUrl.hostname === 'localhost' || rewriteUrl.hostname === '127.0.0.1')
+    ) {
+      rewriteUrl.protocol = 'http:';
+    }
+    response = NextResponse.rewrite(rewriteUrl);
+  } else {
+    response = NextResponse.next();
+  }
 
   response.headers.set('x-trucker-host-mode', hostContext.kind);
   if (hostContext.tenantSlug) {

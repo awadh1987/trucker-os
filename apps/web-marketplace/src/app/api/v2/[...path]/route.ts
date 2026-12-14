@@ -273,6 +273,9 @@ export async function GET(req: NextRequest, context: RouteContext) {
   if (route === 'auth/me') {
     const user = getAuthenticatedUser(req);
     if (!user) {
+      if (req.nextUrl.searchParams.get('optional') === '1') {
+        return NextResponse.json({ authenticated: false, user: null }, { status: 200 });
+      }
       return NextResponse.json({ authenticated: false, detail: 'Not authenticated.' }, { status: 401 });
     }
     return NextResponse.json({

@@ -387,15 +387,25 @@ async def health_check() -> dict[str, str]:
 @app.get("/health/ready", tags=["System"])
 async def readiness_check(
     session: AsyncSession = Depends(get_async_session),
-    redis_client: aioredis.Redis = Depends(get_redis),
+    redis_client: aioredis.Redis | None = Depends(get_redis),
 ) -> dict[str, Any]:
-    """Readiness probe verifying PostgreSQL/PostGIS and Redis connectivity."""
-    pg_version = await session.scalar(text("SELECT postgis_lib_version()"))
-    redis_pong = await redis_client.ping()
+    """Readiness probe verifying database and Redis connectivity."""
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "unknown"
+    if dialect_name == "sqlite":
+        db_ok = await session.scalar(text("SELECT 1"))
+        db_status = f"sqlite:{db_ok}"
+    else:
+        pg_version = await session.scalar(text("SELECT postgis_lib_version()"))
+        db_status = str(pg_version)
+    redis_pong = False
+    if redis_client is not None:
+        with contextlib.suppress(Exception):
+            redis_pong = bool(await redis_client.ping())
     return {
         "status": "ready",
-        "postgres_postgis": str(pg_version),
-        "redis_connected": bool(redis_pong),
+        "database": db_status,
+        "redis_connected": redis_pong,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
 

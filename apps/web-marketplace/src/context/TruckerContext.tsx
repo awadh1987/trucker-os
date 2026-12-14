@@ -30,6 +30,25 @@ export type { ThemeMode, UserSession, FxRateMap };
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || '/api';
 
+/**
+ * Joins an API base URL (e.g. `/api`) and path without duplicating `/api/`.
+ */
+export function buildApiUrl(base: string, path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedBase = base.replace(/\/+$/, '');
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  if (
+    normalizedBase &&
+    (normalizedPath === normalizedBase || normalizedPath.startsWith(`${normalizedBase}/`))
+  ) {
+    return normalizedPath;
+  }
+  if (normalizedBase.endsWith('/api') && normalizedPath.startsWith('/api/')) {
+    return `${normalizedBase}${normalizedPath.slice(4)}`;
+  }
+  return `${normalizedBase}${normalizedPath}`;
+}
+
 interface TruckerContextValue {
   locale: LocaleCode;
   setLocale: (l: LocaleCode) => void;
@@ -85,7 +104,7 @@ export function TruckerProvider({ children }: { children: React.ReactNode }) {
       if (!headers.has('X-Requested-With')) {
         headers.set('X-Requested-With', 'XMLHttpRequest');
       }
-      const url = path.startsWith('http') ? path : `${apiBase}${path}`;
+      const url = buildApiUrl(apiBase, path);
       if (typeof window !== 'undefined' && !path.includes('security/session-config')) {
         window.dispatchEvent(new CustomEvent('trucker:activity'));
       }
@@ -141,7 +160,7 @@ export function TruckerProvider({ children }: { children: React.ReactNode }) {
 
   const refreshSession = useCallback(async (): Promise<UserSession | null> => {
     try {
-      const res = await authFetch('/v2/auth/me');
+      const res = await authFetch('/v2/auth/me?optional=1');
       if (!res.ok) {
         setUserState(null);
         accessTokenRef.current = null;
@@ -154,6 +173,7 @@ export function TruckerProvider({ children }: { children: React.ReactNode }) {
         return nextUser;
       }
       setUserState(null);
+      accessTokenRef.current = null;
       return null;
     } catch {
       return null;

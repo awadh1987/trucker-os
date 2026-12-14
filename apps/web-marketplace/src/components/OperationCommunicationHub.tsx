@@ -206,7 +206,7 @@ export function OperationCommunicationHub({
     setLoading(true);
     try {
       const res = await authFetch(
-        `/api/v2/communications/threads/${encodeURIComponent(operationId)}`
+        `/v2/communications/threads/${encodeURIComponent(operationId)}`
       );
       if (res.ok) {
         const data = (await res.json()) as {
@@ -285,7 +285,7 @@ export function OperationCommunicationHub({
   useEffect(() => {
     if (activeTab === 'CHAT' && messages.length > 0) {
       void authFetch(
-        `/api/v2/communications/threads/${encodeURIComponent(operationId)}/read`,
+        `/v2/communications/threads/${encodeURIComponent(operationId)}/read`,
         { method: 'POST', body: JSON.stringify({}) }
       );
     }
@@ -429,12 +429,12 @@ export function OperationCommunicationHub({
         fd.append('capture_source', stagedSource);
         fd.append('file', stagedFile, stagedFile.name);
         res = await authFetch(
-          `/api/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
+          `/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
           { method: 'POST', body: fd }
         );
       } else {
         res = await authFetch(
-          `/api/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
+          `/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
           {
             method: 'POST',
             body: JSON.stringify({
@@ -479,7 +479,7 @@ export function OperationCommunicationHub({
     setFeedback(null);
     try {
       const res = await authFetch(
-        `/api/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
+        `/v2/communications/threads/${encodeURIComponent(operationId)}/messages`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -514,7 +514,7 @@ export function OperationCommunicationHub({
       ? `https://trucker-ye.online/track/${trackingToken}`
       : `https://trucker-ye.online/shipments/${operationId}`;
     try {
-      const res = await authFetch('/api/v2/communications/whatsapp/send', {
+      const res = await authFetch('/v2/communications/whatsapp/send', {
         method: 'POST',
         body: JSON.stringify({
           phone: omniPhone.trim(),
@@ -554,7 +554,7 @@ export function OperationCommunicationHub({
     setOmniBusy('EMAIL');
     setFeedback(null);
     try {
-      const res = await authFetch('/api/v2/communications/email/send', {
+      const res = await authFetch('/v2/communications/email/send', {
         method: 'POST',
         body: JSON.stringify({
           to: omniEmail.trim(),

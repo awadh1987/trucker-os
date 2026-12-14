@@ -1251,10 +1251,14 @@ def get_database_url() -> str:
 
 
 def create_engine_from_env() -> AsyncEngine:
-    """Build pooled SQLAlchemy 2.0 AsyncEngine configured for PostgreSQL/asyncpg."""
+    """Build pooled SQLAlchemy 2.0 AsyncEngine configured for PostgreSQL/asyncpg or SQLite."""
+    db_url = get_database_url()
+    echo = os.getenv("SQL_ECHO", "false").lower() == "true"
+    if db_url.startswith("sqlite"):
+        return create_async_engine(db_url, echo=echo)
     return create_async_engine(
-        get_database_url(),
-        echo=os.getenv("SQL_ECHO", "false").lower() == "true",
+        db_url,
+        echo=echo,
         pool_size=int(os.getenv("DATABASE_POOL_SIZE", "20")),
         max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "10")),
         pool_pre_ping=True,
@@ -1277,29 +1281,33 @@ async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 async def bootstrap_database(target_engine: AsyncEngine | None = None) -> None:
-    """Enable PostGIS + TimescaleDB, create tables, convert GPS table to hypertable, and seed reference data."""
+    """Enable PostGIS + TimescaleDB (on PostgreSQL), create tables, and seed reference data."""
     active_engine = target_engine or engine
+    is_sqlite = active_engine.dialect.name == "sqlite"
 
     async with active_engine.begin() as conn:
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;"))
+        if not is_sqlite:
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb CASCADE;"))
         await conn.run_sync(Base.metadata.create_all)
-        await conn.execute(
-            text(
-                "SELECT create_hypertable("
-                "'gps_telemetry_pings', 'recorded_at', "
-                "if_not_exists => TRUE, migrate_data => TRUE);"
+        if not is_sqlite:
+            await conn.execute(
+                text(
+                    "SELECT create_hypertable("
+                    "'gps_telemetry_pings', 'recorded_at', "
+                    "if_not_exists => TRUE, migrate_data => TRUE);"
+                )
             )
-        )
 
     session_factory = async_sessionmaker(bind=active_engine, class_=AsyncSession, expire_on_commit=False)
     async with session_factory() as session:
-        # Seed 12 Yemen & GCC Logistics Hubs idempotently
-        existing_hubs = set((await session.scalars(select(LogisticsHub.hub_code))).all())
-        for hub in YEMEN_GCC_HUBS_SEED:
-            if hub["hub_code"] not in existing_hubs:
-                wkt_point = f"SRID=4326;POINT({hub['longitude']} {hub['latitude']})"
-                session.add(LogisticsHub(**hub, location=wkt_point))
+        # Seed 12 Yemen & GCC Logistics Hubs idempotently (PostgreSQL/PostGIS; skip if SQLite lacks SpatiaLite)
+        if not is_sqlite:
+            existing_hubs = set((await session.scalars(select(LogisticsHub.hub_code))).all())
+            for hub in YEMEN_GCC_HUBS_SEED:
+                if hub["hub_code"] not in existing_hubs:
+                    wkt_point = f"SRID=4326;POINT({hub['longitude']} {hub['latitude']})"
+                    session.add(LogisticsHub(**hub, location=wkt_point))
 
         # Seed US GAAP Chart of Accounts idempotently
         existing_accounts = set((await session.scalars(select(GlAccount.account_code))).all())
@@ -1336,3 +1344,21 @@ async def bootstrap_database(target_engine: AsyncEngine | None = None) -> None:
                 )
 
         await session.commit()
+
+
+from sqlalchemy import event, text as _sa_text
+
+
+@event.listens_for(Base.metadata, "before_create")
+def _sqlite_compat(target: Any, connection: Any, **kw: Any) -> None:
+    if connection.dialect.name == "sqlite":
+        for tbl in target.tables.values():
+            for col in tbl.columns:
+                if getattr(col.type, "spatial_index", False):
+                    col.type.spatial_index = False
+                if col.server_default is not None:
+                    raw = str(getattr(col.server_default, "arg", ""))
+                    if "::" in raw:
+                        col.server_default.arg = _sa_text(raw.split("::")[0])
+                    elif "TIMEZONE" in raw.upper():
+                        col.server_default.arg = _sa_text("CURRENT_TIMESTAMP")
